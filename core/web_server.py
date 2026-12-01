@@ -2207,8 +2207,20 @@ def logout():
     return resp
 
 
+CONSOLE_INDEX = Path("static/console/index.html")
+
+
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
+    # 新版控制台（陪伴 / 工作双模式），文件缺失时回退到经典版
+    try:
+        return HTMLResponse(CONSOLE_INDEX.read_text(encoding="utf-8"), headers={"Cache-Control": "no-cache"})
+    except FileNotFoundError:
+        return HTMLResponse(HTML_CONTENT)
+
+
+@app.get("/classic", response_class=HTMLResponse)
+def dashboard_classic():
     return HTMLResponse(HTML_CONTENT)
 
 # ============================================================

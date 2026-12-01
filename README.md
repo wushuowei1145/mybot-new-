@@ -10,7 +10,7 @@
 - **虚拟形象**：Live2D 和 VRM 3D 皮套支持
 - **语音功能**：TTS 语音合成、STT 语音识别
 - **知识库**：向量检索、语义搜索
-- **Web控制台**：实时监控、配置管理、日志查看
+- **Web控制台**：陪伴 / 工作双模式，Live2D 人物舞台（模型接入方法见 [static/console/README.md](static/console/README.md)），实时监控、配置管理、日志查看；旧版页面在 `/classic`
 
 ## 📦 快速开始
 

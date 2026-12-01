@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MyBot · Console</title>
+<link rel="stylesheet" href="/static/console/console.css">
+</head>
+<body data-mode="companion">
+
+<!-- 背景层：陪伴模式的全息网格 / 工作模式的警戒条纹，由 CSS 按模式切换 -->
+<div class="fx fx-base"></div>
+<div class="fx fx-grid"></div>
+<div class="fx fx-glow"></div>
+<div class="fx fx-scan"></div>
+<div class="fx fx-hazard"></div>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark"></span>
+    <span class="brand-name">MYBOT<sup>&reg;</sup></span>
+    <span class="brand-sub" data-c="companion">COMPANION / 01</span>
+    <span class="brand-sub" data-c="work">OPERATIONS / 02</span>
+  </div>
+
+  <div class="mode-switch" role="tablist" aria-label="界面模式">
+    <button class="mode-btn" data-to="companion" role="tab">陪伴</button>
+    <button class="mode-btn" data-to="work" role="tab">工作</button>
+    <span class="mode-indicator"></span>
+  </div>
+
+  <div class="topbar-right">
+    <span class="sys-dot" id="sysDot" title="后端状态"></span>
+    <span class="clock" id="clock">--:--:--</span>
+    <a class="top-link" href="/classic" title="旧版控制台（完整表单）">经典版</a>
+    <a class="top-link" href="/logout">退出</a>
+  </div>
+</header>
+
+<main>
+  <!-- ======================= 陪伴模式 ======================= -->
+  <section class="view view-companion" id="viewCompanion">
+    <div class="stage-dock stage-dock-main" id="dockMain">
+      <!-- 人物舞台：模型 canvas 挂在 data-avatar-canvas 里；无模型时显示占位槽 -->
+      <div class="avatar-stage" id="avatarStage" data-avatar="empty" data-state="idle">
+        <div class="avatar-canvas" data-avatar-canvas></div>
+        <div class="avatar-slot" aria-hidden="true">
+          <div class="slot-frame">
+            <i class="c tl"></i><i class="c tr"></i><i class="c bl"></i><i class="c br"></i>
+          </div>
+          <div class="slot-core">
+            <div class="slot-cross"></div>
+            <div class="ruler ruler-l"></div><div class="ruler ruler-r"></div>
+            <div class="slot-eye"><span></span></div>
+            <div class="slot-mouth"><span></span><span></span><span></span><span></span><span></span><span></span><span></span></div>
+          </div>
+          <div class="slot-label">
+            <div class="slot-title">AVATAR SLOT</div>
+            <div class="slot-status" data-avatar-status>模型未接入</div>
+          </div>
+        </div>
+        <div class="avatar-halo"></div>
+        <div class="stage-tag"><sup>01</sup>AVATAR<em>LIVE2D</em></div>
+        <div class="stage-scale"></div>
+        <div class="avatar-readout" data-avatar-readout></div>
+      </div>
+    </div>
+
+    <div class="chat-panel">
+      <div class="chat-head">
+        <div>
+          <div class="chat-name" id="botName">MyBot</div>
+          <div class="chat-state"><span class="state-dot"></span><span id="chatStateText">在线 · 待命</span></div>
+        </div>
+        <div class="chat-tools">
+          <button class="icon-btn" id="btnClearChat" title="清空本页对话">清屏</button>
+        </div>
+      </div>
+      <div class="chat-log" id="chatLog"></div>
+      <div class="chat-hint" id="chatHint"></div>
+      <form class="chat-input" id="chatForm" autocomplete="off">
+        <textarea id="chatInput" rows="1" placeholder="说点什么…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <button type="submit" class="send-btn" id="sendBtn"><span>发送</span></button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ======================= 工作模式 ======================= -->
+  <section class="view view-work" id="viewWork">
+    <nav class="work-nav" id="workNav">
+      <button data-panel="overview" class="active"><b>01</b>总览</button>
+      <button data-panel="stats"><b>02</b>统计</button>
+      <button data-panel="config"><b>03</b>配置</button>
+      <button data-panel="plugins"><b>04</b>插件</button>
+      <button data-panel="knowledge"><b>05</b>知识库</button>
+      <button data-panel="live"><b>06</b>直播</button>
+      <button data-panel="game"><b>07</b>游戏</button>
+      <button data-panel="logs"><b>08</b>日志</button>
+      <div class="nav-warn"><span>CAUTION</span></div>
+    </nav>
+
+    <div class="work-body">
+      <div class="work-title"><span class="wt-code" id="wtCode">01</span><h1 id="wtName">总览</h1><span class="wt-line"></span></div>
+
+      <!-- 总览 -->
+      <div class="panel active" data-panel="overview">
+        <div class="tiles" id="ovTiles"></div>
+        <div class="grid2">
+          <div class="box"><h3>适配器</h3><div class="chips" id="ovAdapters"></div></div>
+          <div class="box"><h3>插件</h3><div class="chips" id="ovPlugins"></div></div>
+        </div>
+        <div class="box"><h3>资源占用</h3><div class="meters" id="ovPerf"></div></div>
+      </div>
+
+      <!-- 统计 -->
+      <div class="panel" data-panel="stats">
+        <div class="tiles" id="stTiles"></div>
+        <div class="box"><h3>近 7 天消息量</h3><div class="bars" id="stBars"></div></div>
+      </div>
+
+      <!-- 配置 -->
+      <div class="panel" data-panel="config">
+        <div class="box">
+          <div class="box-head">
+            <h3>config/agents.yaml</h3>
+            <div class="btn-row">
+              <button class="btn" id="cfgReload">重新读取</button>
+              <button class="btn" id="cfgApply">热重载 AI</button>
+              <button class="btn primary" id="cfgSave">保存</button>
+            </div>
+          </div>
+          <p class="note">按配置文件结构自动生成。密钥类字段显示为 ********，不修改就保持原值。需要逐项说明的表单请用右上角“经典版”。</p>
+          <div class="cfg-tree" id="cfgTree">读取中…</div>
+        </div>
+      </div>
+
+      <!-- 插件 -->
+      <div class="panel" data-panel="plugins">
+        <div class="grid2">
+          <div class="box"><h3>上传插件（ZIP）</h3>
+            <div class="row"><input type="file" id="plZip" accept=".zip"><button class="btn primary" id="plUpload">上传</button></div>
+            <p class="note warn-note">插件会以本机权限执行代码，只安装可信来源的插件。</p>
+          </div>
+          <div class="box"><h3>新建插件骨架</h3>
+            <div class="row"><input type="text" id="plNew" placeholder="插件名，如 my_plugin"><button class="btn" id="plCreate">创建</button></div>
+          </div>
+        </div>
+        <div id="plList"></div>
+      </div>
+
+      <!-- 知识库 -->
+      <div class="panel" data-panel="knowledge">
+        <div class="box"><h3>添加条目</h3>
+          <input type="text" id="kbTitle" placeholder="标题">
+          <textarea id="kbContent" rows="4" placeholder="内容"></textarea>
+          <div class="row"><input type="text" id="kbTags" placeholder="标签，逗号分隔"><button class="btn primary" id="kbAdd">添加</button></div>
+        </div>
+        <div id="kbList"></div>
+      </div>
+
+      <!-- 直播 -->
+      <div class="panel" data-panel="live">
+        <div class="tiles" id="lvTiles"></div>
+        <div class="box"><h3>直播控制</h3>
+          <div class="row"><input type="text" id="lvTopic" placeholder="直播主题（可选）">
+            <label class="check"><input type="checkbox" id="lvStream"> 视频推流</label></div>
+          <div class="btn-row">
+            <button class="btn primary" id="lvStart">开播</button>
+            <button class="btn danger" id="lvStop">下播</button>
+            <button class="btn" id="lvSis">换妹妹</button>
+            <button class="btn" id="lvSister">换姐姐</button>
+          </div>
+          <p class="note">房间号、Cookie、推流地址在“配置”页的 bilibili_live / live 段里改。</p>
+        </div>
+        <div class="box"><h3>弹幕互动</h3><div class="console-log" id="lvHistory"></div></div>
+      </div>
+
+      <!-- 游戏 -->
+      <div class="panel" data-panel="game">
+        <div class="tiles" id="mcTiles"></div>
+        <div class="grid2">
+          <div class="box"><h3>服务器连接</h3>
+            <label class="check"><input type="checkbox" id="mcEnabled"> 启用 Minecraft 适配器</label>
+            <div class="form-grid">
+              <label>地址<input type="text" id="mcHost"></label>
+              <label>端口<input type="number" id="mcPort"></label>
+              <label>玩家名<input type="text" id="mcUser"></label>
+              <label>登录<select id="mcAuth"><option value="offline">离线</option><option value="microsoft">正版</option></select></label>
+            </div>
+            <button class="btn primary" id="mcSave">保存</button>
+          </div>
+          <div class="box"><h3>发送指令</h3>
+            <div class="row"><input type="text" id="mcCmd" placeholder="/time set day"><button class="btn" id="mcSend">发送</button></div>
+            <h3 class="mt">整合包</h3>
+            <div class="row"><input type="file" id="mcPack" accept=".zip"><button class="btn" id="mcPackUp">上传</button></div>
+            <div id="mcPacks"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 日志 -->
+      <div class="panel" data-panel="logs">
+        <div class="box">
+          <div class="box-head"><h3>对话日志（最近 100 条）</h3>
+            <div class="btn-row"><label class="check"><input type="checkbox" id="lgAuto" checked> 自动刷新</label><button class="btn danger" id="lgClear">清空</button></div>
+          </div>
+          <div class="console-log tall" id="lgList"></div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="work-side">
+      <div class="side-head"><span>PILOT LINK</span><i></i></div>
+      <div class="stage-dock stage-dock-work" id="dockWork"></div>
+      <div class="mini-log" id="miniLog"></div>
+      <form class="mini-input" id="miniForm" autocomplete="off">
+        <span>&gt;</span><input id="miniInput" placeholder="指令 / 对话">
+      </form>
+    </aside>
+  </section>
+</main>
+
+<div class="mode-wipe" id="modeWipe"><div class="wipe-text"><b>MODE SHIFT</b><span id="wipeSub"></span></div></div>
+<div class="toast" id="toast"></div>
+
+<script src="/static/console/avatar.config.js"></script>
+<script src="/static/console/avatar.js"></script>
+<script src="/static/console/console.js"></script>
+</body>
+</html>
