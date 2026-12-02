@@ -32,11 +32,14 @@ def _load_dotenv():
 _load_dotenv()
 
 from core.bot import Bot
+from core.bootstrap import ensure_config
 from core.web_server import app, set_bot_instance
 import uvicorn
 
 
 async def main():
+    if ensure_config():
+        print("📝 已从模板创建 config/agents.yaml，请配置需要启用的功能")
     print("=" * 50)
     print("🚀 MyBot 启动中...")
     print(f"🐍 Python 编码: {sys.getdefaultencoding()}")

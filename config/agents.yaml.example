@@ -1,0 +1,102 @@
+# 首次启动自动复制为 agents.yaml；本地配置和密钥不会提交到 Git。
+# 在 config/.env 中填写 MYBOT_LLM_API_KEY，然后重启或在控制台重新加载配置。
+llm_provider: "deepseek"
+llm_api_key: ""
+llm_main_model: "deepseek-chat"  # 主 AI：聊天与对话表达
+llm_sub_model: "deepseek-chat"   # 子 AI：工作模式规划、执行与复核
+llm_custom_api_base: ""
+
+main_persona: |-
+  你是小喵，一个友善的 AI 助手。用自然的中文回答用户。
+  需要工具时使用【调用工具】标记，交给管家执行。
+sub_persona: |-
+  你是管家，负责执行工具调用并准确汇报结果。
+
+behavior:
+  proactive: false
+  group_at_only: true
+
+adapters:
+  onebot_ws_url: ""  # 使用 QQ 时填写，例如 ws://127.0.0.1:6700
+
+web:
+  host: "127.0.0.1"
+  port: 8000
+
+memory:
+  enabled: false
+  path: "data/memory"
+
+permissions:
+  admin_users: []
+  blacklist_users: []
+
+embedding:
+  api_base: ""
+  api_key: ""
+  model: ""
+
+rerank:
+  api_base: ""
+  api_key: ""
+  model: ""
+  local_url: ""
+
+tts:
+  enabled: false
+  provider: "edge"  # qwen / siliconflow / edge
+  edge_voice: "zh-CN-XiaoxiaoNeural"
+
+stt:
+  enabled: false
+  api_base: "https://api.openai.com/v1"
+  api_key: ""
+  model: "whisper-1"
+
+content_filter:
+  enabled: false
+
+bilibili_live:
+  room_id: ""
+  cookie: ""
+  uid: ""
+
+live:
+  topic: "今天和大家随便聊聊~"
+  sister_name: "小莓"
+
+minecraft:
+  enabled: false
+  proactive: false
+  proactive_interval: 30
+
+vmc:
+  enabled: false
+  ip: "127.0.0.1"
+  port: 39539
+  relay_port: 39540
+
+avatar:
+  enabled: false
+  vmc_ip: "127.0.0.1"
+  vmc_port: 39539
+  enable_idle: true
+  enable_breathing: true
+  enable_blink: true
+  enable_saccade: true
+  enable_lip_sync: true
+  enable_emotion: true
+
+vrm:
+  enabled: false
+  model_path: "static/vrm/Chocolat.vrm"
+  scale: 1.0
+
+tools:
+  weather_api_key: ""
+
+# 仅工作模式入口使用 harness；普通聊天仍使用现有流程。
+work_mode:
+  enabled: true
+  max_rounds: 8
+  max_seconds: 180

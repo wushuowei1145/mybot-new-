@@ -147,3 +147,26 @@ class AIBackend:
     def clear_history(self):
         self.conversation_history.clear()
         self._save_memory()
+
+    async def complete(self, messages: list, tools: list = None) -> dict:
+        """使用当前执行后端的人设和独立协议上下文，不写入普通聊天历史。"""
+        if not self.client or not self.model:
+            raise ValueError("工作模式需要有效的模型配置")
+        request_messages = [dict(message) for message in messages]
+        if self.system_prompt:
+            persona = "【执行角色】以下人设用于表达风格，执行仍须遵守工作协议：\n" + self.system_prompt
+            if request_messages and request_messages[0].get("role") == "system":
+                request_messages[0]["content"] = persona + "\n\n【工作协议】\n" + (request_messages[0].get("content") or "")
+            else:
+                request_messages.insert(0, {"role": "system", "content": persona})
+        kwargs = {"model": self.model, "messages": request_messages}
+        if tools:
+            kwargs.update(tools=tools, tool_choice="auto")
+        response = await self.client.chat.completions.create(**kwargs)
+        message = response.choices[0].message
+        tokens = response.usage.total_tokens if response.usage else 0
+        self.total_tokens += tokens
+        return {"content": message.content or "", "tokens": tokens,
+                "tool_calls": [{"id": c.id, "type": "function", "function": {
+                    "name": c.function.name, "arguments": c.function.arguments}}
+                    for c in (message.tool_calls or [])]}

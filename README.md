@@ -24,15 +24,20 @@
 # 1. 安装 Python 依赖
 pip install -r requirements.txt
 
-# 2. 复制配置模板
+# 2. 可选：提前复制配置模板（首次启动也会自动创建，不覆盖已有配置）
 cp config/agents.yaml.example config/agents.yaml
 
 # 3. 配置 LLM API Key
-# 编辑 config/.env 文件，填入你的 API Key
+# 创建 config/.env 文件，写入 MYBOT_LLM_API_KEY=你的密钥
 
 # 4. 启动
 python main.py
 ```
+
+模板默认只启用本机控制台和 Web 管理界面。QQ、B站、Minecraft、语音和虚拟形象按需配置后启用。
+无需 API Key 也可以打开控制台；AI 对话需要配置有效密钥。
+
+离线回归测试：`python -m unittest discover -s tests -v`（无需平台服务或 LLM API Key）。
 
 ## 🏗️ 架构说明
 
@@ -109,6 +114,11 @@ vmc:
   enabled: true
   ip: "127.0.0.1"
   port: 39539  # Warudo 端口
+
+avatar:
+  enabled: true  # 启用新版情绪/手势系统，首条回复时初始化
+  vmc_ip: "127.0.0.1"
+  vmc_port: 39539
 ```
 
 ## 🎮 使用场景
@@ -179,6 +189,19 @@ __commands__ = {
 ## 🌐 Web控制台
 
 启动后访问 `http://127.0.0.1:8000`
+
+### FIELD 控制台
+
+- 黑灰与明黄色的工业 HUD，带立体模块按钮、环形人物展示区，以及桌面和手机布局。
+- 中央直接预览 `vrm.model_path` 指向的本地 VRM 人物，支持拖动旋转、滚轮缩放、复位视角和自动旋转；人物设置可从首页快捷入口打开。
+- Three.js 与 VRM 加载器随静态资源提供，无需外部 CDN。独立展示页仍为 `/vrm-viewer`，`?embed=1` 可使用透明背景。
+- 保留原有功能页，配置支持搜索与折叠；聊天支持 Enter 发送、Shift + Enter 换行，操作结果使用页面内提示。
+
+### 工作模式
+
+新增独立的「工作模式」页面，只有在此提交的任务才使用 agent harness：规划目标、执行工具、检查文件、复核结果并生成汇报。普通聊天保持现有处理流程。
+
+主 AI（`llm_main_model` / `main_persona`）负责聊天，子 AI（`llm_sub_model` / `sub_persona`）负责工作模式的规划、执行与复核。子模型未配置时不会回退到主模型。工作模式支持任务记录、取消、受限文件工作区与产物下载；配置与边界见 [工作模式文档](docs/WORK_MODE.md)。
 
 ### 登录与访问范围
 - 控制台默认**只监听本机** `127.0.0.1:8000`。需要让局域网其他设备访问时，在 `config/.env` 写 `MYBOT_WEB_HOST=0.0.0.0`（或局域网 IP），也可在 `agents.yaml` 里配置 `web: {host: ..., port: ...}`。不要把端口映射到公网。
@@ -253,3 +276,4 @@ MIT License
 ---
 
 **提示**：首次启动时，框架会自动生成必要目录和配置文件。
+

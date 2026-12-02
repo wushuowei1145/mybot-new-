@@ -222,13 +222,18 @@ class AuthMiddleware:
 LOGIN_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>MyBot 登录</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<style>body{font-family:sans-serif;display:flex;justify-content:center;margin-top:12vh}
-form{display:flex;flex-direction:column;gap:10px;width:320px}input,button{padding:8px;font-size:15px}
-.err{color:#c33}</style></head>
-<body><form method="post" action="/login">
-<h2>MyBot 控制台登录</h2>
-<div>请输入管理令牌（启动日志中打印，或见 config/.env 里的 MYBOT_ADMIN_TOKEN）</div>
+<link rel="stylesheet" href="/static/ui/dashboard.css"></head>
+<body class="login-shell"><div class="ambient" aria-hidden="true"></div><form class="login-panel" method="post" action="/login">
+<div class="brand"><span class="brand-mark">M<span>+</span></span><span>MYBOT<small>FIELD CONTROL SYSTEM</small></span></div>
+<span class="eyebrow">ACCESS TERMINAL / 本地管理入口</span>
+<h1>连接控制终端</h1>
+<p>输入启动日志中的管理令牌，或使用 config/.env 中的 MYBOT_ADMIN_TOKEN。</p>
+<div aria-live="polite">
 __ERROR__
-<input type="password" name="token" autocomplete="current-password" autofocus required>
-<button type="submit">登录</button>
+</div>
+<label for="loginToken">管理令牌</label>
+<input id="loginToken" type="password" name="token" autocomplete="current-password" placeholder="输入你的管理令牌" autofocus required>
+<button class="btn" type="submit">进入控制台</button>
+<div class="login-foot">MYBOT / LOCAL CONTROL INTERFACE</div>
 </form></body></html>"""
+

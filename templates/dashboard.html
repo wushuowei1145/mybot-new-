@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>MyBot · FIELD 控制台</title>
+<link href="/static/ui/dashboard.css" rel="stylesheet"/><link href="/static/ui/favicon.svg" rel="icon" type="image/svg+xml"/><script defer="True" src="/static/ui/dashboard.js"></script><link href="/static/ui/work-mode.css" rel="stylesheet"/><script defer="True" src="/static/ui/work-mode.js"></script></head>
+<body class="hud-shell"><svg aria-hidden="true" class="icon-sprite" xmlns="http://www.w3.org/2000/svg"><defs><symbol id="i-grid" viewbox="0 0 24 24"><rect height="7" width="7" x="3" y="3"></rect><rect height="7" width="7" x="14" y="3"></rect><rect height="7" width="7" x="3" y="14"></rect><rect height="7" width="7" x="14" y="14"></rect></symbol><symbol id="i-chat" viewbox="0 0 24 24"><path d="M4 4h16v12H9l-5 4z"></path><path d="M8 8h8M8 12h5"></path></symbol><symbol id="i-chart" viewbox="0 0 24 24"><path d="M4 4v16h17M8 16v-5M13 16V7M18 16V4"></path></symbol><symbol id="i-config" viewbox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"></path><rect fill="currentColor" height="4" width="3" x="7" y="4"></rect><rect fill="currentColor" height="4" width="3" x="15" y="10"></rect><rect fill="currentColor" height="4" width="3" x="9" y="16"></rect></symbol><symbol id="i-plugin" viewbox="0 0 24 24"><path d="M8 3v5H3v8h5v5h8v-5h5V8h-5V3z"></path><path d="M10 11h4v3h-4z"></path></symbol><symbol id="i-book" viewbox="0 0 24 24"><path d="M4 4h7v16H4zM13 4h7v16h-7zM7 8h1M16 8h1"></path></symbol><symbol id="i-live" viewbox="0 0 24 24"><circle cx="12" cy="12" r="3"></circle><path d="M6.5 6.5a8 8 0 0 0 0 11M17.5 6.5a8 8 0 0 1 0 11M3 3a13 13 0 0 0 0 18M21 3a13 13 0 0 1 0 18"></path></symbol><symbol id="i-game" viewbox="0 0 24 24"><path d="m4 6 8-3 8 3v12l-8 3-8-3zM4 6l8 4 8-4M12 10v11"></path></symbol><symbol id="i-log" viewbox="0 0 24 24"><rect height="18" width="14" x="5" y="3"></rect><path d="M8 7h8M8 11h8M8 15h5"></path></symbol><symbol id="i-model" viewbox="0 0 24 24"><path d="m12 3 8 4v10l-8 4-8-4V7zM4 7l8 5 8-5M12 12v9"></path></symbol><symbol id="i-reset" viewbox="0 0 24 24"><path d="M4 10a8 8 0 1 1 2 8M4 4v6h6"></path></symbol><symbol id="i-rotate" viewbox="0 0 24 24"><path d="M7 5a9 9 0 0 1 13 7M17 5h4v5M17 19A9 9 0 0 1 4 12M7 19H3v-5"></path></symbol><symbol id="i-exit" viewbox="0 0 24 24"><path d="M10 4H4v16h6M12 12h9M17 8l4 4-4 4"></path></symbol><symbol id="i-sun" viewbox="0 0 24 24"><circle cx="12" cy="12" r="4"></circle><path d="M12 1v3M12 20v3M1 12h3M20 12h3M4 4l2 2M18 18l2 2M4 20l2-2M18 6l2-2"></path></symbol><symbol id="i-work" viewbox="0 0 24 24"><path d="M8 6V3h8v3M3 6h18v15H3zM3 11h18M9 11v3h6v-3"></path></symbol></defs></svg><a class="skip-link" href="#mainContent">跳到主要内容</a><div aria-hidden="true" class="ambient"></div><header class="masthead"><a aria-label="MyBot 控制台首页" class="brand" href="/"><span class="brand-mark">M<span>+</span></span><span>MYBOT<small>FIELD CONTROL SYSTEM</small></span></a><div class="header-divider"></div><div class="header-context"><b>智能体控制终端</b><span>AGENT OPERATIONS / LOCAL WORKSPACE</span></div><div class="header-right"><span class="connection" id="connectionStatus">正在连接</span><div class="mobile-tools"><button aria-label="切换柔光模式" aria-pressed="false" class="icon-button" onclick="toggleTheme()"><svg aria-hidden="true" class="i"><use href="#i-sun"></use></svg></button><a aria-label="退出会话" class="icon-button" href="/logout"><svg aria-hidden="true" class="i"><use href="#i-exit"></use></svg></a></div><span class="header-session">本地管理会话</span><span aria-hidden="true" class="crosshair">+</span></div></header>
+<aside aria-label="控制台导航" class="sidebar"><div class="rail-caption">CONTROL MODULES <span>///</span></div><nav><button aria-current="page" class="nav-btn active" data-tab="dashboard" onclick="switchTab('dashboard',this)"><svg aria-hidden="true" class="i"><use href="#i-grid"></use></svg><span>总览<small>OVERVIEW</small></span><span aria-hidden="true" class="nav-indicator"></span></button><button aria-current="false" class="nav-btn" data-tab="work" onclick="switchTab('work',this)"><svg aria-hidden="true" class="i"><use href="#i-work"></use></svg><span>工作模式<small>WORKSPACE</small></span><span aria-hidden="true" class="nav-indicator"></span></button><button aria-current="false" class="nav-btn" data-tab="chat" onclick="switchTab('chat',this)"><svg aria-hidden="true" class="i"><use href="#i-chat"></use></svg><span>对话<small>COMMUNICATION</small></span><span aria-hidden="true" class="nav-indicator"></span></button><button aria-current="false" class="nav-btn" data-tab="stats" onclick="switchTab('stats',this)"><svg aria-hidden="true" class="i"><use href="#i-chart"></use></svg><span>统计<small>TELEMETRY</small></span><span aria-hidden="true" class="nav-indicator"></span></button><button aria-current="false" class="nav-btn" data-tab="config" onclick="switchTab('config',this)"><svg aria-hidden="true" class="i"><use href="#i-config"></use></svg><span>配置<small>CONFIGURATION</small></span><span aria-hidden="true" class="nav-indicator"></span></button><button aria-current="false" class="nav-btn" data-tab="plugins" onclick="switchTab('plugins',this)"><svg aria-hidden="true" class="i"><use href="#i-plugin"></use></svg><span>插件<small>EXTENSIONS</small></span><span aria-hidden="true" class="nav-indicator"></span></button><button aria-current="false" class="nav-btn" data-tab="knowledge" onclick="switchTab('knowledge',this)"><svg aria-hidden="true" class="i"><use href="#i-book"></use></svg><span>知识库<small>KNOWLEDGE</small></span><span aria-hidden="true" class="nav-indicator"></span></button><button aria-current="false" class="nav-btn" data-tab="live" onclick="switchTab('live',this)"><svg aria-hidden="true" class="i"><use href="#i-live"></use></svg><span>直播<small>BROADCAST</small></span><span aria-hidden="true" class="nav-indicator"></span></button><button aria-current="false" class="nav-btn" data-tab="game" onclick="switchTab('game',this)"><svg aria-hidden="true" class="i"><use href="#i-game"></use></svg><span>游戏<small>MINECRAFT</small></span><span aria-hidden="true" class="nav-indicator"></span></button><button aria-current="false" class="nav-btn" data-tab="logs" onclick="switchTab('logs',this)"><svg aria-hidden="true" class="i"><use href="#i-log"></use></svg><span>日志<small>EVENT LOG</small></span><span aria-hidden="true" class="nav-indicator"></span></button></nav><div class="rail-footer"><button aria-pressed="false" class="theme-toggle" onclick="toggleTheme()"><svg aria-hidden="true" class="i"><use href="#i-sun"></use></svg><span>柔光模式</span></button><a class="logout" href="/logout"><svg aria-hidden="true" class="i"><use href="#i-exit"></use></svg>退出会话</a><p>MYBOT SYSTEM<br/><span>LOCAL CONTROL INTERFACE</span></p></div></aside>
+<div class="main" id="mainContent" tabindex="-1"><div class="page-heading"><div><span class="eyebrow" id="pageEyebrow">SYSTEM OVERVIEW</span><h1 id="pageTitle">控制中心<span> / </span>总览</h1></div><div class="page-meta"><span class="mini-cross">+</span><span>MYBOT / CONTROL</span></div></div>
+<!-- 仪表盘 -->
+<section aria-label="总览" class="tab-content active" id="tab-dashboard">
+<div class="dashboard-layout">
+<div class="hero-stage" data-model-state="loading" id="heroStage">
+<div class="stage-topline"><span><svg aria-hidden="true" class="i"><use href="#i-model"></use></svg> CHARACTER INTERFACE</span><span class="stage-tag">VRM / 3D</span></div>
+<div class="stage-scene">
+<div aria-hidden="true" class="orbital-space"><div class="orbit orbit-outer"></div><div class="orbit orbit-ticks"></div><div class="orbit orbit-accent"></div><div class="orbit orbit-inner"></div><span class="orbit-cross cross-a">+</span><span class="orbit-cross cross-b">+</span><span class="orbit-label">AVATAR DISPLAY UNIT</span></div>
+<div aria-hidden="true" class="stage-grid"></div><div aria-hidden="true" class="holo-platform"></div>
+<div class="model-fallback" id="modelFallback"><svg aria-hidden="true" viewbox="0 0 100 180"><circle cx="50" cy="30" r="19"></circle><path d="M30 60 20 110 32 117 39 155h22l7-38 12-7-10-50zM41 155l-4 20M59 155l4 20"></path></svg><span id="modelLoadText">正在准备人物展示…</span><button class="text-button" hidden="" id="modelRetry" onclick="reloadAvatar()">重新加载人物</button></div>
+<iframe allow="fullscreen" id="avatarFrame" loading="eager" src="about:blank" title="VRM 人物实时展示，可拖动旋转"></iframe>
+<div class="stage-label stage-label-left"><span>当前人物</span><strong id="avatarName">Chocolat</strong><small>LIVE CHARACTER PREVIEW</small></div>
+<div class="stage-label stage-label-right"><span class="label-line"></span><span id="modelStateText">载入模型中</span><small>拖动旋转 / 滚轮缩放</small></div>
+</div>
+<div class="stage-controls"><span class="model-status"><i id="modelStatusDot"></i><span id="modelStatusText">正在载入模型</span></span><div><button aria-label="复位人物视角" class="icon-button" onclick="viewerCommand('reset')" title="复位人物视角"><svg aria-hidden="true" class="i"><use href="#i-reset"></use></svg></button><button aria-label="自动旋转人物" aria-pressed="false" class="icon-button" id="rotateModel" onclick="toggleModelRotation()" title="自动旋转人物"><svg aria-hidden="true" class="i"><use href="#i-rotate"></use></svg></button><a aria-label="独立打开模型展示" class="icon-button" href="/vrm-viewer" rel="noopener" target="_blank" title="独立打开模型展示"><svg aria-hidden="true" class="i"><use href="#i-model"></use></svg></a></div></div>
+<button class="session-launch" onclick="switchTab('chat')"><span><svg aria-hidden="true" class="i"><use href="#i-chat"></use></svg><strong>建立对话</strong><small>START COMMUNICATION</small></span><span aria-hidden="true" class="launch-plus">+</span></button>
+</div>
+<aside aria-label="快捷操作和实时信息" class="dashboard-rail">
+<div class="clock-panel"><div class="clock-caption"><span>LOCAL TIME</span><span id="clockDate">-- / --</span></div><time id="clockTime">--:--:--</time><div class="clock-bottom"><span>本地时间</span><span aria-hidden="true" class="clock-bars">▰▰▰▰▱</span></div></div>
+<div class="quick-grid"><button onclick="switchTab('chat')"><svg aria-hidden="true" class="i"><use href="#i-chat"></use></svg><span>开始对话</span><small>CHAT</small></button><button onclick="switchTab('config')"><svg aria-hidden="true" class="i"><use href="#i-config"></use></svg><span>系统配置</span><small>CONFIG</small></button><button onclick="switchTab('live')"><svg aria-hidden="true" class="i"><use href="#i-live"></use></svg><span>直播控制</span><small>LIVE</small></button><button onclick="openModelConfig()"><svg aria-hidden="true" class="i"><use href="#i-model"></use></svg><span>人物设置</span><small>AVATAR</small></button></div>
+<section class="telemetry panel"><div class="panel-title"><h2>运行负载</h2><span>SYSTEM LOAD</span></div><div class="meter-label"><span>处理器 / CPU</span><b id="cpuValue">—</b></div><div class="meter"><span id="cpuBar"></span></div><div class="meter-label"><span>内存 / RAM</span><b id="memoryValue">—</b></div><div class="meter"><span id="memoryBar"></span></div><div class="agent-ready"><span id="aiStatus">正在获取模型状态</span><small id="aiModel">—</small></div></section>
+</aside>
+</div>
+<div aria-label="系统运行指标" class="status-grid dashboard-metrics" id="statusGrid"></div>
+<div class="module-grid"><section class="panel"><div class="panel-title"><h2>平台适配器</h2><span id="adapterCount">ADAPTERS</span></div><div class="module-list" id="adapterList">正在读取适配器…</div></section><section class="panel"><div class="panel-title"><h2>已加载插件</h2><span id="pluginCount">EXTENSIONS</span></div><div class="module-list" id="pluginList">正在读取插件…</div></section></div>
+</section>
+<!-- 聊天 -->
+<section aria-label="工作模式" class="tab-content" id="tab-work">
+<div class="work-mode-banner"><div><strong>WORK MODE / 子 AI 工作模式</strong><p>主 AI 聊天 · 子 AI 执行任务 · 独立工作上下文</p><p id="workWorkerModel">子 AI 工作模型：正在读取</p></div><button class="btn ghost sm" onclick="switchTab('chat')">切换主 AI 聊天</button></div>
+<div class="work-config-notice" hidden="" id="workConfigNotice"><span id="workConfigMessage"></span><button class="text-button" onclick="openWorkModelConfig()">配置子 AI</button></div>
+<div class="work-layout"><aside aria-label="工作任务历史" class="panel work-history"><div class="work-history-head"><h2>任务记录</h2><button class="text-button" onclick="newWorkTask()">新任务</button></div><div class="work-task-list" id="workTaskList"><p class="work-muted">正在读取任务…</p></div></aside>
+<div class="work-main"><section class="panel work-task-panel"><div class="work-empty" id="workEmpty"><svg aria-hidden="true" class="i"><use href="#i-work"></use></svg><h2>把目标交给工作模式</h2><p class="work-muted">先拆解步骤，再调用工具，最后核对结果。可检索信息、计算，并在任务目录里生成与检查文件。</p><button class="work-example" onclick="document.getElementById('workGoal').value='生成一份三天学习计划，保存为 plan.md 并检查文件';document.getElementById('workGoal').focus()">试试：生成一份学习计划并保存为文件</button></div>
+<div hidden="" id="workTaskContent"><div class="work-task-heading"><div><h2 id="workTaskTitle"></h2><span class="work-status" id="workTaskStatus"></span></div><button class="btn ghost sm" id="workCancel" onclick="cancelWork()">取消任务</button></div><div aria-label="任务阶段" class="work-phases"><span class="work-phase">规划</span><span class="work-phase">执行</span><span class="work-phase">复核</span><span class="work-phase">汇报</span></div><ol class="work-plan" id="workPlan"></ol><div aria-label="任务执行记录" class="work-events" id="workEvents"></div><p class="work-run-meta" id="workRunMeta"></p><section class="work-result" hidden="" id="workResult"><h3>任务结果</h3><div class="work-result-text" id="workResultText"></div></section><div class="work-verification" hidden="" id="workVerification"><p id="workVerificationText"></p><small id="workVerificationMethod"></small></div><div aria-label="任务产物下载" class="work-artifacts" id="workArtifacts"></div></div></section>
+<form class="panel work-composer" onsubmit="startWork(event)"><label for="workGoal">任务目标</label><textarea id="workGoal" maxlength="6000" placeholder="描述你想完成的目标、约束和希望得到的结果…" required="" rows="3"></textarea><div class="work-composer-footer"><p>仅此入口使用工作流程。离开页面后已提交任务继续执行，可从记录中查看或取消。文件保存在独立任务目录。</p><button class="btn" disabled="" id="workSubmit" type="submit">开始任务</button></div></form></div></div></section><div aria-label="对话" class="tab-content" id="tab-chat"><div class="chat-layout"><section class="card chat-panel"><div class="chat-toolbar"><div><span class="eyebrow">DIRECT CHANNEL</span><h2>与 AI 对话</h2></div><button class="btn ghost sm" onclick="clearChat()">清空会话视图</button></div><div aria-live="polite" id="chatBox" role="log"><div class="chat-empty" id="chatEmpty"><svg aria-hidden="true" class="i"><use href="#i-chat"></use></svg><h3>连接你的智能伙伴</h3><p>在这里开始对话，或试试下面的话题。</p><div><button onclick="usePrompt('介绍一下你自己')">介绍一下你自己</button><button onclick="usePrompt('你能帮我做些什么？')">你能做些什么？</button></div></div></div><form class="chat-composer" onsubmit="event.preventDefault();sendChat()"><label class="sr-only" for="chatInput">输入消息</label><textarea id="chatInput" onkeydown="if(event.key==='Enter'&amp;&amp;!event.shiftKey&amp;&amp;!event.isComposing){event.preventDefault();sendChat()}" placeholder="输入消息，开启对话…" rows="2"></textarea><div class="composer-footer"><span>Enter 发送 · Shift + Enter 换行</span><button class="btn" id="sendChatButton" type="submit">发送消息</button></div></form></section><aside class="chat-side panel"><span class="eyebrow">SESSION INFO</span><h2>当前会话</h2><p>控制台独立会话</p><div class="channel-line"></div><p>配置模型与人设后，即可开始连续对话。</p><button class="btn ghost" onclick="switchTab('config')">配置 AI 模型</button><span class="chat-side-caption">COMMUNICATION TERMINAL<br/>MYBOT / LOCAL</span></aside></div></div>
+<!-- 统计 -->
+<div aria-label="统计" class="tab-content" id="tab-stats">
+<div class="card"><h2>▤ 总览</h2><div class="status-grid" id="statsGrid"></div></div>
+<div class="card"><h2>│ 每日消息量（近7天）</h2><div class="bar-chart" id="dailyChart"></div></div>
+</div>
+<!-- 配置 -->
+<div aria-label="配置" class="tab-content" id="tab-config"><div class="config-toolbar"><div class="search-field"><label class="sr-only" for="configSearch">搜索配置模块</label><input id="configSearch" oninput="filterConfig(this.value)" placeholder="搜索配置模块，如语音、VRM、权限…" type="search"/></div><button class="btn" onclick="saveAgentConfig()">保存全部配置</button></div><p class="config-hint">按模块展开设置，保存后可重新加载配置。</p><p class="empty-state" hidden="" id="configEmpty">没有匹配的配置模块</p>
+<details class="card config-section" open="">
+<summary>▣ 大模型提供商</summary><div class="config-body">
+<label for="llm_provider">提供商</label>
+<select id="llm_provider" onchange="onProviderChange()">
+<option value="deepseek">DeepSeek</option>
+<option value="openai">OpenAI</option>
+<option value="qwen">通义千问</option>
+<option value="custom">自定义</option>
+</select>
+<div id="customApiBase" style="display:none;"><label for="llm_custom_api_base">API Base URL</label><input id="llm_custom_api_base" placeholder="https://api.deepseek.com/v1" type="text"/></div>
+<label for="llm_api_key">API Key</label><input id="llm_api_key" placeholder="sk-..." type="password"/>
+<div class="form-columns" style="display:flex;gap:14px;">
+<div style="flex:1"><label for="llm_main_model">主模型（聊天）</label><input id="llm_main_model" list="mainModelList"/><datalist id="mainModelList"></datalist></div>
+<div style="flex:1"><label for="llm_sub_model">子模型（工作）</label><input id="llm_sub_model" list="subModelList"/><datalist id="subModelList"></datalist></div>
+</div>
+<div class="form-columns" style="display:flex;gap:14px;">
+<div style="flex:1"><label for="main_persona">主 AI 人设（聊天）</label><textarea id="main_persona" rows="3"></textarea></div>
+<div style="flex:1"><label for="sub_persona">子 AI 人设（工作）</label><textarea id="sub_persona" rows="3"></textarea></div>
+</div>
+</div></details>
+<details class="card config-section">
+<summary>⊗ 嵌入模型（Embedding）</summary><div class="config-body">
+<label for="emb_api_base">API Base URL</label><input id="emb_api_base" placeholder="https://api.deepseek.com/v1" type="text"/>
+<label for="emb_api_key">API Key</label><input id="emb_api_key" type="password"/>
+<label for="emb_model">模型名</label><input id="emb_model" placeholder="deepseek-chat"/>
+</div></details>
+<details class="card config-section">
+<summary>▁ 重排序模型（Rerank）</summary><div class="config-body">
+<label for="rerank_api_base">API Base URL</label><input id="rerank_api_base" placeholder="可选" type="text"/>
+<label for="rerank_api_key">API Key</label><input id="rerank_api_key" type="password"/>
+<label for="rerank_model">模型名</label><input id="rerank_model" placeholder="可选"/>
+<label for="rerank_local_url">本地服务地址</label><input id="rerank_local_url" placeholder="http://localhost:8888/rerank" type="text"/>
+</div></details>
+<details class="card config-section">
+<summary>◐ 行为设置</summary><div class="config-body">
+<label><input class="check-control" id="proactive" type="checkbox"/> 主动发言</label>
+<label><input class="check-control" id="group_at_only" type="checkbox"/> 群聊仅@回复</label>
+</div></details>
+<details class="card config-section">
+<summary>▢ 多模态配置</summary><div class="config-body">
+<label><input class="check-control" id="multimodal_enabled" type="checkbox"/> 启用多模态</label>
+<label for="mm_provider">提供商</label><select id="mm_provider"><option value="">--</option></select>
+<label for="mm_api_key">API Key</label><input id="mm_api_key" type="password"/>
+<label for="mm_model">模型</label><input id="mm_model" placeholder="vision-model"/>
+</div></details>
+<details class="card config-section"><summary>语音合成 / TTS</summary><div class="config-body"><label><input class="check-control" id="tts_enabled" type="checkbox"/>启用语音合成</label><label for="tts_provider">提供商</label><select id="tts_provider" onchange="toggleTtsProvider()"><option value="edge">Edge TTS</option><option value="qwen">通义千问</option><option value="siliconflow">硅基流动</option></select><div id="ttsQwenConfig"><label for="tts_qwen_api_key">API Key</label><input id="tts_qwen_api_key" type="password"/><label for="tts_qwen_model">模型</label><input id="tts_qwen_model" placeholder="qwen3-tts-flash-realtime"/><label for="tts_qwen_voice">音色</label><input id="tts_qwen_voice" placeholder="Claire"/></div><div id="ttsSiliconflowConfig"><label for="tts_siliconflow_api_key">API Key</label><input id="tts_siliconflow_api_key" type="password"/><label for="tts_siliconflow_model">模型</label><input id="tts_siliconflow_model" placeholder="FunAudioLLM/CosyVoice2-0.5B"/><label for="tts_siliconflow_voice">音色</label><input id="tts_siliconflow_voice" placeholder="FunAudioLLM/CosyVoice2-0.5B:claire"/></div><div id="ttsEdgeConfig"><label for="tts_edge_voice">语音角色</label><input id="tts_edge_voice" placeholder="zh-CN-XiaoxiaoNeural"/></div><label for="tts_speed">语速</label><input id="tts_speed" max="2" min="0.5" step="0.1" type="number" value="1.0"/></div></details>
+<details class="card config-section">
+<summary>◈ 内容审核</summary><div class="config-body">
+<label><input class="check-control" id="cf_enabled" type="checkbox"/> 启用审核</label>
+<label for="cf_mode">审核模式</label>
+<select id="cf_mode" onchange="toggleCfMode()">
+<option value="keyword">关键词</option>
+<option value="ai">AI审核</option>
+<option value="both">两者</option>
+</select>
+<label for="cf_block_words">屏蔽词（逗号分隔）</label><input id="cf_block_words" placeholder="敏感词1,敏感词2" type="text"/>
+<div id="cfAiConfig"><label for="cf_ai_base">AI审核 API Base</label><input id="cf_ai_base" placeholder="https://api.openai.com/v1" type="text"/><label for="cf_ai_key">API Key</label><input id="cf_ai_key" type="password"/><label for="cf_ai_model">模型</label><input id="cf_ai_model" type="text" value="omni-moderation-latest"/></div>
+</div></details>
+<details class="card config-section">
+<summary>▣ 语音识别（STT）</summary><div class="config-body">
+<label><input class="check-control" id="stt_enabled" type="checkbox"/> 启用STT</label>
+<label for="stt_api_base">API Base URL</label><input id="stt_api_base" placeholder="https://api.openai.com/v1" type="text"/>
+<label for="stt_api_key">API Key</label><input id="stt_api_key" type="password"/>
+<label for="stt_model">模型</label><input id="stt_model" type="text" value="whisper-1"/>
+</div></details>
+<details class="card config-section">
+<summary>◐ Live2D 皮套</summary><div class="config-body">
+<label><input class="check-control" id="live2d_enabled" type="checkbox"/> 启用 Live2D</label>
+<label for="live2d_model_name">模型名称</label><input id="live2d_model_name" placeholder="my_model" type="text"/>
+<label for="live2d_model_path">模型文件夹路径</label><input id="live2d_model_path" placeholder="static/live2d/my_model/" type="text"/>
+<label for="live2d_scale">缩放</label><input id="live2d_scale" step="0.1" type="number" value="1.0"/>
+<label for="live2d_x_offset">×偏移</label><input id="live2d_x_offset" type="number" value="0"/>
+<label for="live2d_y_offset">Y偏移</label><input id="live2d_y_offset" type="number" value="0"/>
+</div></details>
+<details class="card config-section" id="vrmConfigSection">
+<summary>◐ VRM 3D皮套</summary><div class="config-body">
+<label><input class="check-control" id="vrm_enabled" type="checkbox"/> 启用 VRM</label>
+<label for="vrm_model_path">模型路径</label><input id="vrm_model_path" placeholder="static/vrm/model.vrm" type="text"/>
+<label for="vrm_scale">缩放</label><input id="vrm_scale" step="0.1" type="number" value="1.0"/>
+<label for="vrm_x_offset">×偏移</label><input id="vrm_x_offset" type="number" value="0"/>
+<label for="vrm_y_offset">Y偏移</label><input id="vrm_y_offset" type="number" value="0"/>
+<label class="toggle-row"><input class="check-control" id="avatar_enabled" type="checkbox"/>启用人物情绪与手势控制</label><p class="field-help">展示区支持 static 目录内的 .vrm 模型。人物可独立预览，情绪与手势控制按需开启。</p></div></details>
+<details class="card config-section">
+<summary>●● 权限管理</summary><div class="config-body">
+<label for="admin_users">管理员ID（逗号分隔）</label><input id="admin_users" placeholder="admin,12345"/>
+<label for="blacklist_users">黑名单ID</label><input id="blacklist_users" placeholder=""/>
+<button class="btn sm ghost" onclick="reloadConfig()">🔄 重载配置</button>
+</div></details>
+<details class="card config-section">
+<summary>◦ 插件市场（预留）</summary><div class="config-body">
+<label><input class="check-control" id="plugin_market_enabled" type="checkbox"/> 启用插件市场</label>
+<label for="plugin_market_url">仓库地址</label><input id="plugin_market_url" placeholder="https://plugins.mybot.com"/>
+</div></details>
+<details class="card config-section">
+<summary>◉ 直播配置</summary><div class="config-body">
+<label><input class="check-control" id="live_enabled" onchange="toggleLiveConfig()" type="checkbox"/> 启用直播功能</label>
+<div id="liveConfigPanel" style="display:none;">
+<label for="live_topic">默认直播话题</label><input id="live_topic" placeholder="今天和大家随便聊聊~" type="text"/>
+<label for="sister_name">妹妹名字</label><input id="sister_name" placeholder="小莓" type="text"/>
+<label for="sister_persona">妹妹人设</label><textarea id="sister_persona" placeholder="活泼可爱，说话带~和♪" rows="2"></textarea>
+<label for="danmaku_retention">弹幕保留条数</label><input id="danmaku_retention" type="number" value="5"/>
+<label for="context_rounds">对话上下文轮数</label><input id="context_rounds" type="number" value="6"/>
+<label for="reply_max_length">回复最大字数</label><input id="reply_max_length" type="number" value="50"/>
+<hr style="margin:16px 0; border-color:var(--border);"/>
+<h3 style="font-size:0.95rem; margin-bottom:12px;">B站直播权限</h3>
+<label for="bili_admin_users">B站管理员ID（逗号分隔）</label><input id="bili_admin_users" placeholder="123456,789012"/>
+<label for="bili_blacklist_users">B站黑名单ID（逗号分隔）</label><input id="bili_blacklist_users" placeholder="345678,901234"/>
+</div>
+</div></details>
+<details class="card config-section">
+<summary>◉ VMC 协议配置</summary><div class="config-body">
+<label><input class="check-control" id="vmc_enabled" onchange="toggleVmcConfig()" type="checkbox"/> 启用 VMC 控制</label>
+<div id="vmcConfigPanel">
+<label for="vmc_ip">VMC 服务 IP</label><input id="vmc_ip" placeholder="127.0.0.1" type="text"/>
+<label for="vmc_port">VMC 服务端口</label><input id="vmc_port" placeholder="39539" type="number"/>
+<button class="btn sm ghost" onclick="testVmcConnection()">🧪 测试连接</button>
+<span id="vmc_test_result" style="margin-left:12px;font-size:0.85rem;"></span>
+</div>
+</div></details>
+<details class="card config-section">
+<summary>⊕ 适配器</summary><div class="config-body">
+<label for="onebot_ws_url">OneBot WebSocket 地址</label><input id="onebot_ws_url" placeholder="ws://127.0.0.1:3001" type="text"/>
+<label for="tg_token">Telegram Bot Token（预留）</label><input id="tg_token" placeholder=""/>
+</div></details>
+</div>
+<!-- 插件 -->
+<div aria-label="插件" class="tab-content" id="tab-plugins">
+<div class="card"><h2>□ 安装插件</h2><input accept=".zip" aria-label="pluginZip" id="pluginZip" type="file"/><button class="btn" onclick="uploadPlugin()">⬆️ 上传安装</button><p id="uploadMsg" style="margin-top:10px;"></p></div>
+<div class="card"><h2>⚙ 快速创建插件</h2><input aria-label="插件名称" id="newPluginName" placeholder="插件名称" type="text"/><button class="btn" onclick="createPlugin()">生成模板</button></div>
+<div id="pluginCards"></div>
+</div>
+<!-- 知识库 -->
+<div aria-label="知识库" class="tab-content" id="tab-knowledge">
+<div class="card"><h2>➕ 添加知识</h2><label for="kbTitle">标题</label><input id="kbTitle" placeholder="知识标题" type="text"/><label for="kbContent">内容</label><textarea id="kbContent" placeholder="知识内容" rows="4"></textarea><label for="kbTags">标签</label><input id="kbTags" placeholder="帮助,使用说明" type="text"/><button class="btn" onclick="addKnowledge()">添加</button></div>
+<div class="card"><h2>▤ 已有知识</h2><div id="knowledgeList"></div></div>
+</div>
+<!-- 直播 -->
+<div aria-label="直播" class="tab-content" id="tab-live">
+<div class="card">
+<h2>⚙ B站直播配置</h2>
+<label for="bili_room_id">直播间房间号</label><input id="bili_room_id" placeholder="输入你的直播间号" type="text"/>
+<label for="bili_cookie">Cookie（F12→控制台→document.cookie）</label><input id="bili_cookie" placeholder="粘贴完整cookie" type="password"/>
+<label for="bili_uid">B站UID</label><input id="bili_uid" placeholder="你的B站UID" type="text"/>
+<label for="bili_admin_users_live">B站管理员ID（逗号分隔）</label><input id="bili_admin_users_live" placeholder="管理员ID" type="text"/>
+<label for="bili_blacklist_users_live">B站黑名单ID（逗号分隔）</label><input id="bili_blacklist_users_live" placeholder="黑名单ID" type="text"/>
+<button class="btn" onclick="saveBiliConfig()">▫ 保存B站配置</button>
+</div>
+<div class="card">
+<h2>◉ 推流配置</h2>
+<label for="live_rtmp_url">RTMP 推流地址</label><input id="live_rtmp_url" placeholder="rtmp://live-push.bilivideo.com/live-bvc/" type="text"/>
+<label for="live_rtmp_key">推流密钥</label><input id="live_rtmp_key" placeholder="从B站直播设置中获取" type="password"/>
+<label for="live_ffmpeg_path">FFmpeg 路径</label><input id="live_ffmpeg_path" placeholder="ffmpeg" type="text"/>
+<button class="btn sm" onclick="saveLiveStreamConfig()">▫ 保存推流配置</button>
+</div>
+<div class="card">
+<h2>◉ 直播控制</h2>
+<p>状态：<span id="liveStatusText2">离线</span></p>
+<p>观众：<span id="liveViewers2">0</span> | 点赞：<span id="liveLikes2">0</span></p>
+<label><input class="check-control" id="live_with_stream" type="checkbox"/> 启用视频推流</label>
+<button class="btn" onclick="startLiveFromPage()">► 一键开播</button>
+<button class="btn ghost" onclick="endLiveFromPage()">□ 下播</button>
+<button class="btn sm ghost" onclick="switchSisFromPage()">● 换妹妹</button>
+<button class="btn sm ghost" onclick="switchSisterFromPage()">◆ 换姐姐</button>
+</div>
+<div class="card">
+<h2>▫ 弹幕互动记录</h2>
+<div id="liveDanmakuLog" style="max-height:300px;overflow-y:auto;font-family:monospace;font-size:0.82rem;background:var(--glass);padding:10px;border-radius:8px;"></div>
+</div>
+</div>
+<!-- 游戏（Minecraft） -->
+<div aria-label="游戏" class="tab-content" id="tab-game">
+<div class="card">
+<h2>⚙ 服务器连接配置</h2>
+<label><input class="check-control" id="mc_enabled" onchange="toggleMcConfig()" type="checkbox"/> 启用 Minecraft 适配器</label>
+<div id="mcConfigPanel">
+<label for="mc_host">服务器地址</label><input id="mc_host" placeholder="127.0.0.1" type="text"/>
+<label for="mc_port">端口</label><input id="mc_port" placeholder="25565" type="number"/>
+<label for="mc_username">AI 玩家名</label><input id="mc_username" placeholder="MyBot_AI" type="text"/>
+<label for="mc_auth">登录模式</label>
+<select id="mc_auth">
+<option value="offline">离线模式 (Offline)</option>
+<option value="microsoft">正版 (Microsoft)</option>
+</select>
+<button class="btn" onclick="saveMinecraftConfig()">▫ 保存配置</button>
+<span id="mcConfigStatus" style="margin-left:12px;"></span>
+</div>
+</div>
+<!-- ===== 新增：实时状态显示 ===== -->
+<div class="card">
+<h2>● AI 实时状态</h2>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;">
+<div><span style="color:var(--text2);">坐标</span><br/><span id="mc_coord">未知</span></div>
+<div><span style="color:var(--text2);">血量</span><br/><span id="mc_health">-</span> / 20</div>
+<div><span style="color:var(--text2);">饥饿</span><br/><span id="mc_food">-</span> / 20</div>
+<div><span style="color:var(--text2);">模式</span><br/><span id="mc_gamemode">-</span></div>
+<div><span style="color:var(--text2);">周围玩家</span><br/><span id="mc_players">-</span></div>
+<div><span style="color:var(--text2);">连接状态</span><br/><span id="mc_connected">×</span></div>
+</div>
+</div>
+<div class="card">
+<h2>□ 整合包管理</h2>
+<p>上传 ZIP 格式的整合包，供玩家下载或后续用于启动器。</p>
+<input accept=".zip" aria-label="packUpload" id="packUpload" type="file"/>
+<button class="btn" onclick="uploadPack()">⬆️ 上传整合包</button>
+<div id="packList" style="margin-top:16px;"></div>
+</div>
+<div class="card">
+<h2>⊗ 桥接状态</h2>
+<p>WebSocket 连接数：<span id="mcBridgeCount">0</span></p>
+<button class="btn sm ghost" onclick="refreshMcBridgeStatus()">🔄 刷新</button>
+</div>
+</div>
+<!-- 日志 -->
+<div aria-label="日志" class="tab-content" id="tab-logs">
+<div class="card"><div id="log"></div><button class="btn ghost sm" onclick="clearLogs()" style="margin-top:10px;">× 清空日志</button></div>
+</div>
+</div>
+<div aria-live="polite" class="toast" hidden="" id="toast" role="status"></div><footer class="system-footer"><span>MYBOT / FIELD CONTROL SYSTEM</span><span>多平台 · 对话 · 虚拟形象</span><span class="footer-cross">+</span></footer></body>
+</html>

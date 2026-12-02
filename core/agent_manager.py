@@ -17,6 +17,7 @@ from typing import Optional
 import pygame
 
 from .ai_backend import AIBackend
+from .bootstrap import ensure_config
 from .tools import TOOLS_META, TOOL_MAP
 from .knowledge import KnowledgeBase
 from .affection import AffectionManager
@@ -92,6 +93,7 @@ def get_provider_config(config: dict) -> tuple:
 class AgentManager:
     def __init__(self, config_path: str = "config/agents.yaml"):
         self.config_path = config_path
+        ensure_config(config_path)
         self.main_ai = None
         self.sub_ai = None
         self.behavior_config = {}
@@ -113,6 +115,8 @@ class AgentManager:
         self.permissions_config = {}
         self.vmc = None
         self.avatar = None  # 新增：虚拟形象
+        self._avatar_started = False
+        self._avatar_lock = asyncio.Lock()
 
         # 自然动画标志
         self._anim_task_blink = None
@@ -642,8 +646,10 @@ class AgentManager:
             # 解析并执行表情/动画指令
             full_reply, has_expr = self._parse_ai_commands(full_reply)
 
-            # 情绪检测仅在 AI 未显式指定表情时作为兜底
-            if not has_expr:
+            # 新版形象按回复驱动；旧 VMC 的情绪检测作为兜底。
+            if self.avatar_config is not None:
+                await self._drive_avatar_with_reply(full_reply, user_message)
+            elif not has_expr:
                 expr = self._detect_emotion(full_reply)
                 self._vmc_set_expression(expr, full_reply)
 
@@ -735,9 +741,8 @@ class AgentManager:
             # 解析并执行表情/动画指令
             reply, has_expr = self._parse_ai_commands(reply)
 
-            # 使用虚拟形象系统（如果已初始化）
-            if self.avatar is not None:
-                # 由子 AI 回复时，让虚拟形象根据回复内容自动驱动
+            # 已启用的虚拟形象在首条回复时延迟初始化。
+            if self.avatar_config is not None:
                 await self._drive_avatar_with_reply(reply, user_message)
             elif not has_expr and self.vmc is not None:
                 # 降级到旧 VMC 系统
@@ -859,22 +864,28 @@ class AgentManager:
     async def _drive_avatar_with_reply(self, reply: str, user_message: str = None):
         """
         根据 AI 回复内容驱动虚拟形象
-        由子 AI 判定情绪和手势
+        根据回复文本自动驱动情绪和手势
         """
-        if not self.avatar:
+        if self.avatar_config is None:
             return
 
         try:
-            # 先启动虚拟形象（如果还没启动）
-            if not hasattr(self, '_avatar_started') or not self._avatar_started:
-                if self.avatar_config:
-                    self.avatar = VirtualAvatar(self.avatar_config)
-                else:
-                    self.avatar = VirtualAvatar()
-                await self.avatar.initialize()
-                await self.avatar.start()
-                self._avatar_started = True
-                logger.info("✅ 虚拟形象已启动")
+            # 首条回复时初始化；并发回复共享同一个实例。
+            async with self._avatar_lock:
+                if not self._avatar_started:
+                    avatar = self.avatar or VirtualAvatar(self.avatar_config)
+                    try:
+                        await avatar.initialize()
+                        await avatar.start()
+                    except Exception:
+                        try:
+                            await avatar.shutdown()
+                        except Exception:
+                            logger.exception("清理虚拟形象失败")
+                        raise
+                    self.avatar = avatar
+                    self._avatar_started = True
+                    logger.info("✅ 虚拟形象已启动")
 
             # 使用增强版说话方法，自动根据回复内容驱动表情和手势
             await self.avatar.say_with_gesture(reply)

@@ -12,6 +12,9 @@ from datetime import datetime
 from pathlib import Path
 from fastapi import FastAPI, Request, File, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from typing import Literal
 from fastapi.staticfiles import StaticFiles
 from core.bot import Bot
 
@@ -34,6 +37,95 @@ app.add_middleware(AuthMiddleware)
 CONFIG_PATH = Path("config/agents.yaml")
 log_messages = []
 bot: Bot = None
+_work_manager = None
+
+
+def get_work_manager():
+    global _work_manager
+    if _work_manager is None:
+        from core.workflow import WorkManager
+        settings = (load_config() or {}).get("work_mode", {})
+        _work_manager = WorkManager(max_rounds=settings.get("max_rounds", 8),
+                                    max_seconds=settings.get("max_seconds", 180))
+    return _work_manager
+
+
+def get_work_backend(reload=False):
+    from plugins.agent_plugin import agent
+    if reload:
+        agent.reload()
+    return agent.sub_ai
+
+
+class WorkRequest(BaseModel):
+    mode: Literal["work"]
+    goal: str = Field(min_length=1, max_length=6000)
+
+
+@app.get("/api/work/tasks")
+async def list_work_tasks():
+    backend = get_work_backend()
+    enabled = (load_config() or {}).get("work_mode", {}).get("enabled", True)
+    return {"tasks": get_work_manager().listing(), "enabled": bool(enabled),
+            "configured": bool(backend and backend.client and backend.model), "mode": "work",
+            "executor": {"role": "sub_ai", "model": backend.model if backend else ""}}
+
+
+@app.post("/api/work/tasks", status_code=202)
+async def start_work_task(data: WorkRequest):
+    if not (load_config() or {}).get("work_mode", {}).get("enabled", True):
+        return JSONResponse(status_code=403, content={"error": "工作模式已在配置中关闭"})
+    backend = get_work_backend(reload=True)
+    if not backend or not backend.client or not backend.model:
+        return JSONResponse(status_code=503, content={"error": "请先配置子 AI 的工作模型（llm_sub_model）和 API Key，并重新加载配置"})
+    try:
+        return get_work_manager().start(data.goal, backend, data.mode,
+                                        executor={"role": "sub_ai", "model": backend.model})
+    except ValueError as error:
+        return JSONResponse(status_code=400, content={"error": str(error)})
+    except RuntimeError as error:
+        return JSONResponse(status_code=429, content={"error": str(error)})
+
+
+@app.get("/api/work/tasks/{task_id}")
+async def get_work_task(task_id: str):
+    task = get_work_manager().get(task_id)
+    return task if task else JSONResponse(status_code=404, content={"error": "未找到任务"})
+
+
+@app.post("/api/work/tasks/{task_id}/cancel")
+async def cancel_work_task(task_id: str):
+    try:
+        return await get_work_manager().cancel(task_id)
+    except KeyError:
+        return JSONResponse(status_code=404, content={"error": "未找到任务"})
+
+
+@app.get("/api/work/tasks/{task_id}/artifacts/{filename:path}")
+async def download_work_artifact(task_id: str, filename: str):
+    import hashlib
+    from core.workflow import Workspace
+    manager = get_work_manager()
+    task = manager.get(task_id)
+    if not task or filename not in {a["path"] for a in task["artifacts"]}:
+        return JSONResponse(status_code=404, content={"error": "未找到任务产物"})
+    try:
+        file = Workspace(manager.root / task_id / "files").path(filename)
+        if not file.is_file():
+            raise ValueError("文件不存在")
+        artifact = next(a for a in task["artifacts"] if a["path"] == filename)
+        if file.stat().st_size > 200000 or hashlib.sha256(file.read_bytes()).hexdigest() != artifact["sha256"]:
+            return JSONResponse(status_code=409, content={"error": "产物已变化，请重新检查后下载"})
+        return FileResponse(file, filename=file.name, media_type="application/octet-stream",
+                            headers={"Cache-Control": "no-store"})
+    except ValueError:
+        return JSONResponse(status_code=400, content={"error": "无效的产物路径"})
+
+
+@app.on_event("shutdown")
+async def stop_work_tasks():
+    if _work_manager is not None:
+        await _work_manager.shutdown()
 
 os.makedirs("static", exist_ok=True)
 app.mount("/static", StaticFiles(directory="static"), name="static")
@@ -405,12 +497,15 @@ def get_status():
     if bot is None:
         return {"error": "Bot not initialized"}
     main_tokens = sub_tokens = 0
+    ai_state = {"configured": False, "model": ""}
     agent_plugin = bot.plugin_manager.get_plugin("agent_plugin")
     if agent_plugin:
         try:
             from plugins.agent_plugin import agent
             if agent:
                 main_tokens, sub_tokens = agent.get_token_usage()
+                ai_state = {"configured": agent.main_ai is not None,
+                            "model": agent.main_ai.model if agent.main_ai else ""}
         except:
             pass
     return {
@@ -418,6 +513,7 @@ def get_status():
         "adapters": bot.get_adapters_status(),
         "plugins": bot.get_plugins_info(),
         "stats": stats,
+        "ai": ai_state,
         "tokens": {"main_ai": main_tokens, "sub_ai": sub_tokens, "total": main_tokens + sub_tokens}
     }
 
@@ -1309,878 +1405,7 @@ def vrm_viewer_page():
 # ============================================================
 # 主仪表盘 HTML（专业版）
 # ============================================================
-HTML_CONTENT = r"""<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>MyBot · 智能控制台</title>
-<style>
-:root {
-    --bg: #ffffff; --bg2: #f5f5f7; --card: rgba(255,255,255,0.8); --glass: rgba(0,0,0,0.03);
-    --text: #1a1a2e; --text2: #4a4a68; --accent: #6366f1; --accent2: #4f46e5;
-    --green: #059669; --red: #dc2626; --border: rgba(0,0,0,0.08);
-    --shadow: 0 4px 20px rgba(0,0,0,0.08); --radius: 20px; --radius-sm: 12px;
-    --bg-gradient: linear-gradient(135deg,#ffffff 0%,#f0f0f5 100%);
-}
-.dark-mode {
-    --bg: #0a0a14; --bg2: #12122a; --card: rgba(255,255,255,0.03); --glass: rgba(255,255,255,0.05);
-    --text: #e8e8f0; --text2: #94a3b8; --accent: #a78bfa; --accent2: #7c3aed;
-    --green: #34d399; --red: #f87171; --border: rgba(255,255,255,0.08);
-    --shadow: 0 8px 32px rgba(0,0,0,0.5);
-    --bg-gradient: linear-gradient(135deg,#0a0a14 0%,#12122a 100%);
-}
-* { margin:0; padding:0; box-sizing:border-box; }
-body { background:var(--bg-gradient); font-family:'Inter','Segoe UI','PingFang SC','Microsoft YaHei',sans-serif; color:var(--text); display:flex; min-height:100vh; transition:all 0.4s; overflow-x:hidden; }
-.bg-blur { position:fixed; top:-20px; left:-20px; right:-20px; bottom:-20px; z-index:-1; filter:blur(80px); transition:background 0.5s; background:radial-gradient(ellipse at 50% 50%, rgba(139,92,246,0.12) 0%, transparent 60%), radial-gradient(ellipse at 80% 20%, rgba(59,130,246,0.08) 0%, transparent 50%), radial-gradient(ellipse at 20% 80%, rgba(236,72,153,0.08) 0%, transparent 50%); }
-.sidebar { width:280px; background:rgba(26,26,46,0.8); backdrop-filter:blur(20px); padding:32px 20px; border-right:1px solid var(--border); display:flex; flex-direction:column; gap:6px; box-shadow:var(--shadow); z-index:10; }
-.sidebar .logo { font-size:1.4rem; font-weight:700; color:var(--accent); margin-bottom:28px; padding:0 14px; display:flex; align-items:center; gap:10px; letter-spacing:0.5px; }
-.sidebar .logo span { font-size:1.8rem; }
-.nav-btn { width:100%; text-align:left; padding:13px 18px; border-radius:var(--radius-sm); background:transparent; border:none; color:var(--text2); cursor:pointer; font-size:0.95rem; transition:all 0.25s; display:flex; align-items:center; gap:12px; font-weight:500; }
-.nav-btn:hover { background:var(--glass); color:var(--text); transform:translateX(4px); }
-.nav-btn.active { background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; font-weight:600; box-shadow:0 4px 20px rgba(139,92,246,0.4); }
-.nav-btn .icon { font-size:1.2rem; width:24px; text-align:center; }
-.theme-toggle { margin-top:auto; padding:12px; text-align:center; cursor:pointer; border-radius:var(--radius-sm); background:var(--glass); color:var(--text2); transition:all 0.3s; font-size:0.9rem; font-weight:500; border:1px solid var(--border); }
-.theme-toggle:hover { background:var(--accent2); color:#fff; border-color:var(--accent); }
-.main { flex:1; padding:40px 48px; overflow-y:auto; }
-.tab-content { display:none; animation:fadeIn 0.35s ease; }
-.tab-content.active { display:block; }
-@keyframes fadeIn { from{opacity:0;transform:translateY(12px);} to{opacity:1;transform:translateY(0);} }
-h1 { font-size:2rem; font-weight:700; margin-bottom:28px; color:var(--text); letter-spacing:-0.5px; }
-.card { background:var(--card); backdrop-filter:blur(20px); border-radius:var(--radius); padding:28px 32px; margin-bottom:24px; border:1px solid var(--border); box-shadow:var(--shadow); transition:all 0.3s; }
-.card:hover { border-color:rgba(139,92,246,0.3); transform:translateY(-2px); box-shadow:0 12px 48px rgba(0,0,0,0.5); }
-.card h2 { font-size:1.1rem; font-weight:600; margin-bottom:20px; color:var(--text); display:flex; align-items:center; gap:10px; }
-label { display:block; margin-bottom:6px; color:var(--text2); font-size:0.85rem; font-weight:500; }
-input,textarea,select { width:100%; padding:12px 16px; background:var(--glass); border:1px solid var(--border); border-radius:var(--radius-sm); color:var(--text); margin-bottom:16px; outline:none; font-size:0.92rem; transition:all 0.2s; }
-input:focus,textarea:focus,select:focus { border-color:var(--accent); box-shadow:0 0 0 3px rgba(139,92,246,0.15); }
-textarea { resize:vertical; min-height:80px; font-family:inherit; }
-.btn { padding:12px 26px; background:linear-gradient(135deg,var(--accent),var(--accent2)); border:none; border-radius:var(--radius-sm); color:#fff; font-size:0.92rem; font-weight:600; cursor:pointer; transition:all 0.3s; display:inline-flex; align-items:center; gap:8px; box-shadow:0 4px 16px rgba(139,92,246,0.3); }
-.btn:hover { transform:translateY(-3px); box-shadow:0 8px 28px rgba(139,92,246,0.5); }
-.btn.ghost { background:var(--glass); color:var(--text); box-shadow:none; border:1px solid var(--border); }
-.btn.ghost:hover { background:rgba(139,92,246,0.15); border-color:var(--accent); }
-.btn.sm { padding:8px 16px; font-size:0.85rem; }
-.status-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:16px; }
-.status-item { background:var(--glass); border-radius:var(--radius-sm); padding:22px 18px; text-align:center; border:1px solid var(--border); transition:all 0.3s; }
-.status-item:hover { border-color:var(--accent); transform:translateY(-3px); box-shadow:0 8px 24px rgba(139,92,246,0.2); }
-.status-item .value { font-size:1.9rem; font-weight:700; color:var(--accent); }
-.status-item .label { font-size:0.8rem; color:var(--text2); margin-top:8px; font-weight:500; }
-.badge { display:inline-block; padding:6px 14px; border-radius:24px; font-size:0.8rem; font-weight:500; margin:4px 6px; background:rgba(139,92,246,0.15); color:var(--accent); border:1px solid rgba(139,92,246,0.3); transition:all 0.2s; }
-.badge.on { background:rgba(52,211,153,0.15); color:var(--green); border-color:rgba(52,211,153,0.4); }
-#log { background:rgba(0,0,0,0.2); border-radius:var(--radius-sm); padding:16px; height:300px; overflow-y:auto; font-family:'Consolas','Monaco',monospace; font-size:0.85rem; line-height:1.7; border:1px solid var(--border); }
-.log-line { padding:5px 10px; border-radius:8px; margin-bottom:4px; }
-.log-line.user { background:rgba(139,92,246,0.15); border-left:3px solid var(--accent); }
-.log-line.bot { background:rgba(52,211,153,0.1); border-left:3px solid var(--green); }
-.plugin-card { background:var(--glass); border-radius:var(--radius-sm); padding:18px 22px; margin-bottom:12px; border:1px solid var(--border); transition:all 0.25s; }
-.plugin-card:hover { border-color:var(--accent); transform:translateX(4px); }
-.plugin-card summary { cursor:pointer; font-weight:600; font-size:0.98rem; color:var(--text); }
-.bar-chart { display:flex; align-items:flex-end; gap:12px; height:160px; padding:12px 0; }
-.bar { flex:1; background:linear-gradient(180deg,var(--accent),var(--accent2)); border-radius:8px 8px 0 0; min-height:6px; position:relative; transition:all 0.4s; }
-.bar:hover { opacity:0.85; transform:scaleX(1.05); }
-.bar .val { position:absolute; top:-24px; left:50%; transform:translateX(-50%); font-size:0.72rem; font-weight:600; color:var(--text); }
-.bar .lbl { position:absolute; bottom:-24px; left:50%; transform:translateX(-50%); font-size:0.72rem; color:var(--text2); font-weight:500; }
-#chatBox { display:flex; flex-direction:column; gap:6px; padding:8px; }
-.chat-msg { max-width:72%; padding:10px 16px; border-radius:18px; word-break:break-word; font-size:0.92rem; line-height:1.5; }
-.chat-msg.user { align-self:flex-end; background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; box-shadow:0 4px 12px rgba(139,92,246,0.3); }
-.chat-msg.bot { align-self:flex-start; background:var(--glass); color:var(--text); border:1px solid var(--border); }
-.game-pack-item { display:flex; justify-content:space-between; align-items:center; padding:10px 14px; border-bottom:1px solid var(--border); transition:all 0.2s; }
-.game-pack-item:hover { background:var(--glass); }
-.game-pack-item button { margin-left:14px; }
-@media (max-width:768px) {
-    body { flex-direction:column; }
-    .sidebar { width:100%; flex-direction:row; flex-wrap:wrap; padding:14px; gap:8px; }
-    .sidebar .logo { margin-bottom:0; margin-right:14px; font-size:1.1rem; }
-    .nav-btn { padding:9px 14px; font-size:0.82rem; width:auto; }
-    .main { padding:18px; }
-    .status-grid { grid-template-columns:repeat(2,1fr); }
-}
-</style>
-</head>
-<body>
-<div class="bg-blur" id="bgBlur"></div>
-<div class="sidebar">
-    <div class="logo"><span>▣</span> MyBot 控制台</div>
-    <button class="nav-btn active" data-tab="dashboard" onclick="switchTab('dashboard',this)"><span class="icon">▤</span> 仪表盘</button>
-    <button class="nav-btn" data-tab="chat" onclick="switchTab('chat',this)"><span class="icon">▫</span> 对话</button>
-    <button class="nav-btn" data-tab="stats" onclick="switchTab('stats',this)"><span class="icon">▁</span> 统计</button>
-    <button class="nav-btn" data-tab="config" onclick="switchTab('config',this)"><span class="icon">⚙</span> 配置</button>
-    <button class="nav-btn" data-tab="plugins" onclick="switchTab('plugins',this)"><span class="icon">▫</span> 插件</button>
-    <button class="nav-btn" data-tab="knowledge" onclick="switchTab('knowledge',this)"><span class="icon">▤</span> 知识库</button>
-    <button class="nav-btn" data-tab="live" onclick="switchTab('live',this)"><span class="icon">◉</span> 直播</button>
-    <button class="nav-btn" data-tab="game" onclick="switchTab('game',this)"><span class="icon">▢</span> 游戏</button>
-    <button class="nav-btn" data-tab="logs" onclick="switchTab('logs',this)"><span class="icon">▤</span> 日志</button>
-    <div class="theme-toggle" onclick="toggleTheme()">◐ 切换主题</div>
-</div>
-<div class="main">
-    <!-- 仪表盘 -->
-    <div id="tab-dashboard" class="tab-content active">
-        <h1>控制台</h1>
-        <div class="card"><h2><span class="icon">▤</span> 系统状态</h2><div class="status-grid" id="statusGrid"></div></div>
-        <div class="card"><h2><span class="icon">⚙</span> 适配器</h2><div id="adapterList">加载中...</div></div>
-        <div class="card"><h2><span class="icon">▫</span> 已加载插件</h2><div id="pluginList">加载中...</div></div>
-    </div>
-
-    <!-- 聊天 -->
-    <div id="tab-chat" class="tab-content">
-        <h1><span class="icon">▫</span> 与 AI 对话</h1>
-        <div class="card" style="height:65vh;display:flex;flex-direction:column;">
-            <div id="chatBox" style="flex:1;overflow-y:auto;padding:10px;background:var(--glass);border-radius:12px;margin-bottom:12px;"></div>
-            <div style="display:flex;gap:10px;">
-                <input id="chatInput" type="text" placeholder="输入消息..." style="flex:1;margin-bottom:0;" onkeydown="if(event.key==='Enter')sendChat()">
-                <button class="btn" onclick="sendChat()">发送</button>
-            </div>
-        </div>
-    </div>
-
-    <!-- 统计 -->
-    <div id="tab-stats" class="tab-content">
-        <h1>▁ 数据统计</h1>
-        <div class="card"><h2>▤ 总览</h2><div class="status-grid" id="statsGrid"></div></div>
-        <div class="card"><h2>│ 每日消息量（近7天）</h2><div class="bar-chart" id="dailyChart"></div></div>
-    </div>
-
-    <!-- 配置 -->
-    <div id="tab-config" class="tab-content">
-        <h1>⚙ 系统配置</h1>
-        <div class="card">
-            <h2>▣ 大模型提供商</h2>
-            <label>提供商</label>
-            <select id="llm_provider" onchange="onProviderChange()">
-                <option value="deepseek">DeepSeek</option>
-                <option value="openai">OpenAI</option>
-                <option value="qwen">通义千问</option>
-                <option value="custom">自定义</option>
-            </select>
-            <div id="customApiBase" style="display:none;"><label>API Base URL</label><input id="llm_custom_api_base" type="text" placeholder="https://api.deepseek.com/v1"></div>
-            <label>API Key</label><input id="llm_api_key" type="password" placeholder="sk-...">
-            <div style="display:flex;gap:14px;">
-                <div style="flex:1"><label>主模型</label><input id="llm_main_model" list="mainModelList"><datalist id="mainModelList"></datalist></div>
-                <div style="flex:1"><label>子模型</label><input id="llm_sub_model" list="subModelList"><datalist id="subModelList"></datalist></div>
-            </div>
-            <div style="display:flex;gap:14px;">
-                <div style="flex:1"><label>主AI人设</label><textarea id="main_persona" rows="3"></textarea></div>
-                <div style="flex:1"><label>子AI人设</label><textarea id="sub_persona" rows="3"></textarea></div>
-            </div>
-        </div>
-        <div class="card">
-            <h2>⊗ 嵌入模型（Embedding）</h2>
-            <label>API Base URL</label><input id="emb_api_base" type="text" placeholder="https://api.deepseek.com/v1">
-            <label>API Key</label><input id="emb_api_key" type="password">
-            <label>模型名</label><input id="emb_model" placeholder="deepseek-chat">
-        </div>
-        <div class="card">
-            <h2>▁ 重排序模型（Rerank）</h2>
-            <label>API Base URL</label><input id="rerank_api_base" type="text" placeholder="可选">
-            <label>API Key</label><input id="rerank_api_key" type="password">
-            <label>模型名</label><input id="rerank_model" placeholder="可选">
-            <label>本地服务地址</label><input id="rerank_local_url" type="text" placeholder="http://localhost:8888/rerank">
-        </div>
-        <div class="card">
-            <h2>◐ 行为设置</h2>
-            <label><input type="checkbox" id="proactive"> 主动发言</label>
-            <label><input type="checkbox" id="group_at_only"> 群聊仅@回复</label>
-        </div>
-        <div class="card">
-            <h2>▢ 多模态配置</h2>
-            <label><input type="checkbox" id="multimodal_enabled"> 启用多模态</label>
-            <label>提供商</label><select id="mm_provider"><option value="">--</option></select>
-            <label>API Key</label><input id="mm_api_key" type="password">
-            <label>模型</label><input id="mm_model" placeholder="vision-model">
-        </div>
-        <div class="card">
-            <h2>▣ 语音合成（TTS）</h2>
-            <label><input type="checkbox" id="tts_enabled"> 启用TTS</label>
-            <label>提供商</label>
-            <select id="tts_provider" onchange="toggleTtsProvider()">
-                <option value="fish">Fish Audio</option>
-                <option value="edge">Edge TTS</option>
-                <option value="vits">VITS</option>
-                <option value="openai">OpenAI TTS</option>
-            </select>
-            <div id="ttsFishConfig"><label>Fish API Key</label><input id="tts_fish_api_key" type="password"><label>Fish 音色</label><input id="tts_fish_voice" type="text" placeholder="default"></div>
-            <div id="ttsEdgeConfig" style="display:none;"><label>语音角色</label><input id="tts_edge_voice" type="text" placeholder="zh-CN-XiaoxiaoNeural"></div>
-            <div id="ttsOpenaiConfig" style="display:none;"><label>模型</label><input id="tts_openai_model" type="text" placeholder="tts-1"><label>音色</label><input id="tts_openai_voice" type="text" placeholder="alloy"></div>
-            <div id="ttsVitsConfig" style="display:none;"><label>API地址</label><input id="tts_vits_api" type="text" placeholder="http://localhost:5000/api/tts"></div>
-            <label>语速</label><input id="tts_speed" type="number" step="0.1" value="1.0">
-        </div>
-        <div class="card">
-            <h2>◈ 内容审核</h2>
-            <label><input type="checkbox" id="cf_enabled"> 启用审核</label>
-            <label>审核模式</label>
-            <select id="cf_mode" onchange="toggleCfMode()">
-                <option value="keyword">关键词</option>
-                <option value="ai">AI审核</option>
-                <option value="both">两者</option>
-            </select>
-            <label>屏蔽词（逗号分隔）</label><input id="cf_block_words" type="text" placeholder="敏感词1,敏感词2">
-            <div id="cfAiConfig"><label>AI审核 API Base</label><input id="cf_ai_base" type="text" placeholder="https://api.openai.com/v1"><label>API Key</label><input id="cf_ai_key" type="password"><label>模型</label><input id="cf_ai_model" type="text" value="omni-moderation-latest"></div>
-        </div>
-        <div class="card">
-            <h2>▣ 语音识别（STT）</h2>
-            <label><input type="checkbox" id="stt_enabled"> 启用STT</label>
-            <label>API Base URL</label><input id="stt_api_base" type="text" placeholder="https://api.openai.com/v1">
-            <label>API Key</label><input id="stt_api_key" type="password">
-            <label>模型</label><input id="stt_model" type="text" value="whisper-1">
-        </div>
-        <div class="card">
-            <h2>◐ Live2D 皮套</h2>
-            <label><input type="checkbox" id="live2d_enabled"> 启用 Live2D</label>
-            <label>模型名称</label><input id="live2d_model_name" type="text" placeholder="my_model">
-            <label>模型文件夹路径</label><input id="live2d_model_path" type="text" placeholder="static/live2d/my_model/">
-            <label>缩放</label><input id="live2d_scale" type="number" step="0.1" value="1.0">
-            <label>×偏移</label><input id="live2d_x_offset" type="number" value="0">
-            <label>Y偏移</label><input id="live2d_y_offset" type="number" value="0">
-        </div>
-        <div class="card">
-            <h2>◐ VRM 3D皮套</h2>
-            <label><input type="checkbox" id="vrm_enabled"> 启用 VRM</label>
-            <label>模型路径</label><input id="vrm_model_path" type="text" placeholder="static/vrm/model.vrm">
-            <label>缩放</label><input id="vrm_scale" type="number" step="0.1" value="1.0">
-            <label>×偏移</label><input id="vrm_x_offset" type="number" value="0">
-            <label>Y偏移</label><input id="vrm_y_offset" type="number" value="0">
-        </div>
-        <div class="card">
-            <h2>●● 权限管理</h2>
-            <label>管理员ID（逗号分隔）</label><input id="admin_users" placeholder="admin,12345">
-            <label>黑名单ID</label><input id="blacklist_users" placeholder="">
-            <button class="btn sm ghost" onclick="reloadConfig()">🔄 重载配置</button>
-        </div>
-        <div class="card">
-            <h2>◦ 插件市场（预留）</h2>
-            <label><input type="checkbox" id="plugin_market_enabled"> 启用插件市场</label>
-            <label>仓库地址</label><input id="plugin_market_url" placeholder="https://plugins.mybot.com">
-        </div>
-        <div class="card">
-            <h2>◉ 直播配置</h2>
-            <label><input type="checkbox" id="live_enabled" onchange="toggleLiveConfig()"> 启用直播功能</label>
-            <div id="liveConfigPanel" style="display:none;">
-                <label>默认直播话题</label><input id="live_topic" type="text" placeholder="今天和大家随便聊聊~">
-                <label>妹妹名字</label><input id="sister_name" type="text" placeholder="小莓">
-                <label>妹妹人设</label><textarea id="sister_persona" rows="2" placeholder="活泼可爱，说话带~和♪"></textarea>
-                <label>弹幕保留条数</label><input id="danmaku_retention" type="number" value="5">
-                <label>对话上下文轮数</label><input id="context_rounds" type="number" value="6">
-                <label>回复最大字数</label><input id="reply_max_length" type="number" value="50">
-                <hr style="margin:16px 0; border-color:var(--border);">
-                <h3 style="font-size:0.95rem; margin-bottom:12px;">B站直播权限</h3>
-                <label>B站管理员ID（逗号分隔）</label><input id="bili_admin_users" placeholder="123456,789012">
-                <label>B站黑名单ID（逗号分隔）</label><input id="bili_blacklist_users" placeholder="345678,901234">
-            </div>
-        </div>
-        <div class="card">
-            <h2>◉ VMC 协议配置</h2>
-            <label><input type="checkbox" id="vmc_enabled" onchange="toggleVmcConfig()"> 启用 VMC 控制</label>
-            <div id="vmcConfigPanel">
-                <label>VMC 服务 IP</label><input id="vmc_ip" type="text" placeholder="127.0.0.1">
-                <label>VMC 服务端口</label><input id="vmc_port" type="number" placeholder="39539">
-                <button class="btn sm ghost" onclick="testVmcConnection()">🧪 测试连接</button>
-                <span id="vmc_test_result" style="margin-left:12px;font-size:0.85rem;"></span>
-            </div>
-        </div>
-        <div class="card">
-            <h2>⊕ 适配器</h2>
-            <label>OneBot WebSocket 地址</label><input id="onebot_ws_url" type="text" placeholder="ws://127.0.0.1:3001">
-            <label>Telegram Bot Token（预留）</label><input id="tg_token" placeholder="">
-        </div>
-        <button class="btn" onclick="saveAgentConfig()" style="margin-top:10px;">▫ 保存全部配置</button>
-    </div>
-
-    <!-- 插件 -->
-    <div id="tab-plugins" class="tab-content">
-        <h1>▫ 插件管理</h1>
-        <div class="card"><h2>□ 安装插件</h2><input type="file" id="pluginZip" accept=".zip"><button class="btn" onclick="uploadPlugin()">⬆️ 上传安装</button><p id="uploadMsg" style="margin-top:10px;"></p></div>
-        <div class="card"><h2>⚙ 快速创建插件</h2><input id="newPluginName" type="text" placeholder="插件名称"><button class="btn" onclick="createPlugin()">生成模板</button></div>
-        <div id="pluginCards"></div>
-    </div>
-
-    <!-- 知识库 -->
-    <div id="tab-knowledge" class="tab-content">
-        <h1>▤ 知识库管理</h1>
-        <div class="card"><h2>➕ 添加知识</h2><label>标题</label><input id="kbTitle" type="text" placeholder="知识标题"><label>内容</label><textarea id="kbContent" rows="4" placeholder="知识内容"></textarea><label>标签</label><input id="kbTags" type="text" placeholder="帮助,使用说明"><button class="btn" onclick="addKnowledge()">添加</button></div>
-        <div class="card"><h2>▤ 已有知识</h2><div id="knowledgeList"></div></div>
-    </div>
-
-    <!-- 直播 -->
-    <div id="tab-live" class="tab-content">
-        <h1>◉ 直播管理</h1>
-        <div class="card">
-            <h2>⚙ B站直播配置</h2>
-            <label>直播间房间号</label><input id="bili_room_id" type="text" placeholder="输入你的直播间号">
-            <label>Cookie（F12→控制台→document.cookie）</label><input id="bili_cookie" type="password" placeholder="粘贴完整cookie">
-            <label>B站UID</label><input id="bili_uid" type="text" placeholder="你的B站UID">
-            <label>B站管理员ID（逗号分隔）</label><input id="bili_admin_users" type="text" placeholder="管理员ID">
-            <label>B站黑名单ID（逗号分隔）</label><input id="bili_blacklist_users" type="text" placeholder="黑名单ID">
-            <button class="btn" onclick="saveBiliConfig()">▫ 保存B站配置</button>
-        </div>
-        <div class="card">
-            <h2>◉ 推流配置</h2>
-            <label>RTMP 推流地址</label><input id="live_rtmp_url" type="text" placeholder="rtmp://live-push.bilivideo.com/live-bvc/">
-            <label>推流密钥</label><input id="live_rtmp_key" type="password" placeholder="从B站直播设置中获取">
-            <label>FFmpeg 路径</label><input id="live_ffmpeg_path" type="text" placeholder="ffmpeg">
-            <button class="btn sm" onclick="saveLiveStreamConfig()">▫ 保存推流配置</button>
-        </div>
-        <div class="card">
-            <h2>◉ 直播控制</h2>
-            <p>状态：<span id="liveStatusText2">离线</span></p>
-            <p>观众：<span id="liveViewers2">0</span> | 点赞：<span id="liveLikes2">0</span></p>
-            <label><input type="checkbox" id="live_with_stream"> 启用视频推流</label>
-            <button class="btn" onclick="startLiveFromPage()">► 一键开播</button>
-            <button class="btn ghost" onclick="endLiveFromPage()">□ 下播</button>
-            <button class="btn sm ghost" onclick="switchSisFromPage()">● 换妹妹</button>
-            <button class="btn sm ghost" onclick="switchSisterFromPage()">◆ 换姐姐</button>
-        </div>
-        <div class="card">
-            <h2>▫ 弹幕互动记录</h2>
-            <div id="liveDanmakuLog" style="max-height:300px;overflow-y:auto;font-family:monospace;font-size:0.82rem;background:var(--glass);padding:10px;border-radius:8px;"></div>
-        </div>
-    </div>
-
-    <!-- 游戏（Minecraft） -->
-    <div id="tab-game" class="tab-content">
-        <h1>▢ 游戏管理 · Minecraft</h1>
-        <div class="card">
-            <h2>⚙ 服务器连接配置</h2>
-            <label><input type="checkbox" id="mc_enabled" onchange="toggleMcConfig()"> 启用 Minecraft 适配器</label>
-            <div id="mcConfigPanel">
-                <label>服务器地址</label><input id="mc_host" type="text" placeholder="127.0.0.1">
-                <label>端口</label><input id="mc_port" type="number" placeholder="25565">
-                <label>AI 玩家名</label><input id="mc_username" type="text" placeholder="MyBot_AI">
-                <label>登录模式</label>
-                <select id="mc_auth">
-                    <option value="offline">离线模式 (Offline)</option>
-                    <option value="microsoft">正版 (Microsoft)</option>
-                </select>
-                <button class="btn" onclick="saveMinecraftConfig()">▫ 保存配置</button>
-                <span id="mcConfigStatus" style="margin-left:12px;"></span>
-            </div>
-        </div>
-        <!-- ===== 新增：实时状态显示 ===== -->
-        <div class="card">
-            <h2>● AI 实时状态</h2>
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;">
-                <div><span style="color:var(--text2);">坐标</span><br><span id="mc_coord">未知</span></div>
-                <div><span style="color:var(--text2);">血量</span><br><span id="mc_health">-</span> / 20</div>
-                <div><span style="color:var(--text2);">饥饿</span><br><span id="mc_food">-</span> / 20</div>
-                <div><span style="color:var(--text2);">模式</span><br><span id="mc_gamemode">-</span></div>
-                <div><span style="color:var(--text2);">周围玩家</span><br><span id="mc_players">-</span></div>
-                <div><span style="color:var(--text2);">连接状态</span><br><span id="mc_connected">×</span></div>
-            </div>
-        </div>
-        <div class="card">
-            <h2>□ 整合包管理</h2>
-            <p>上传 ZIP 格式的整合包，供玩家下载或后续用于启动器。</p>
-            <input type="file" id="packUpload" accept=".zip">
-            <button class="btn" onclick="uploadPack()">⬆️ 上传整合包</button>
-            <div id="packList" style="margin-top:16px;"></div>
-        </div>
-        <div class="card">
-            <h2>⊗ 桥接状态</h2>
-            <p>WebSocket 连接数：<span id="mcBridgeCount">0</span></p>
-            <button class="btn sm ghost" onclick="refreshMcBridgeStatus()">🔄 刷新</button>
-        </div>
-    </div>
-
-    <!-- 日志 -->
-    <div id="tab-logs" class="tab-content">
-        <h1>▤ 对话日志</h1>
-        <div class="card"><div id="log"></div><button class="btn ghost sm" onclick="clearLogs()" style="margin-top:10px;">× 清空日志</button></div>
-    </div>
-</div>
-
-<script>
-// ===== 全局变量 =====
-var currentTab='dashboard', theme='light';
-var providers={}, allModels={};
-
-// ===== 主题 =====
-function toggleTheme(){
-    theme=theme==='dark'?'light':'dark';
-    document.body.classList.toggle('dark-mode',theme==='dark');
-    localStorage.setItem('mybot_theme',theme);
-    // 强制重绘，确保过渡生效
-    document.body.style.opacity='0.99';
-    setTimeout(function(){ document.body.style.opacity='1'; }, 50);
-}
-
-// ===== 切换标签 =====
-function switchTab(tab,btn){
-    document.querySelectorAll('.tab-content').forEach(e=>e.classList.remove('active'));
-    document.getElementById('tab-'+tab).classList.add('active');
-    document.querySelectorAll('.nav-btn').forEach(b=>b.classList.remove('active'));
-    if(btn)btn.classList.add('active');
-    currentTab=tab;
-    if(tab==='plugins') loadPluginCards();
-    if(tab==='stats') loadStats();
-    if(tab==='knowledge') loadKnowledge();
-    if(tab==='live') { loadBiliConfig(); updateLiveStatus2(); }
-    if(tab==='game') { loadMinecraftConfig(); loadPackList(); updateMcBridgeStatus(); updateMcStatus(); }
-}
-
-// ===== 加载提供商 =====
-async function loadProviders(){
-    var r=await fetch('/api/providers');
-    providers=await r.json();
-    allModels={};
-    for(var k in providers) allModels[k]=providers[k].models||[];
-    var opts='<option value="">--</option>';
-    for(var k in providers) opts+='<option value="'+k+'">'+providers[k].name+'</option>';
-    document.getElementById('mm_provider').innerHTML=opts;
-}
-
-function onProviderChange(){
-    var prov=document.getElementById('llm_provider').value;
-    document.getElementById('customApiBase').style.display=prov==='custom'?'block':'none';
-    var models=allModels[prov]||[];
-    var d1=document.getElementById('mainModelList'), d2=document.getElementById('subModelList');
-    d1.innerHTML=''; d2.innerHTML='';
-    models.forEach(function(m){ d1.innerHTML+='<option value="'+m+'">'; d2.innerHTML+='<option value="'+m+'">'; });
-}
-
-function toggleTtsProvider(){
-    var p=document.getElementById('tts_provider').value;
-    document.getElementById('ttsFishConfig').style.display=p==='fish'?'block':'none';
-    document.getElementById('ttsEdgeConfig').style.display=p==='edge'?'block':'none';
-    document.getElementById('ttsOpenaiConfig').style.display=p==='openai'?'block':'none';
-    document.getElementById('ttsVitsConfig').style.display=p==='vits'?'block':'none';
-}
-
-function toggleCfMode(){
-    var m=document.getElementById('cf_mode').value;
-    document.getElementById('cfAiConfig').style.display=(m==='ai'||m==='both')?'block':'none';
-}
-
-function toggleVmcConfig(){
-    document.getElementById('vmcConfigPanel').style.display=document.getElementById('vmc_enabled').checked?'block':'none';
-}
-
-function toggleLiveConfig(){
-    document.getElementById('liveConfigPanel').style.display=document.getElementById('live_enabled').checked?'block':'none';
-}
-
-// ===== 加载状态 =====
-async function loadStatus(){
-    var r=await fetch('/api/status'); var d=await r.json();
-    var s=d.system, a=d.adapters, p=d.plugins, t=d.tokens;
-    document.getElementById('statusGrid').innerHTML=
-        '<div class="status-item"><div class="value">'+(s.running?'●':'○')+'</div><div class="label">运行状态</div></div>'+
-        '<div class="status-item"><div class="value">'+s.uptime_seconds+'s</div><div class="label">运行时长</div></div>'+
-        '<div class="status-item"><div class="value">'+(t?t.total:0)+'</div><div class="label">Token 消耗</div></div>'+
-        '<div class="status-item"><div class="value">'+s.python_version+'</div><div class="label">Python</div></div>';
-    var ah=''; a.forEach(function(x){ ah+='<span class="badge'+(x.running?' on':'')+'">'+x.name+' '+(x.running?'●':'×')+'</span>'; });
-    document.getElementById('adapterList').innerHTML=ah;
-    var ph=''; p.forEach(function(x){ ph+='<span class="badge">'+x.name+' '+(x.has_event_handler?'▣':'▣')+'</span>'; });
-    document.getElementById('pluginList').innerHTML=ph;
-}
-
-// ===== 统计 =====
-async function loadStats(){
-    var r=await fetch('/api/stats'); var d=await r.json();
-    document.getElementById('statsGrid').innerHTML=
-        '<div class="status-item"><div class="value">'+d.total_messages+'</div><div class="label">总消息数</div></div>'+
-        '<div class="status-item"><div class="value">'+d.tool_calls+'</div><div class="label">工具调用</div></div>'+
-        '<div class="status-item"><div class="value">'+Object.keys(d.daily_messages).length+'</div><div class="label">活跃天数</div></div>';
-    var days=[]; for(var i=6;i>=0;i--){var dt=new Date();dt.setDate(dt.getDate()-i);var k=dt.toISOString().split('T')[0];days.push({label:k.slice(5),count:d.daily_messages[k]||0});}
-    var max=Math.max.apply(null,days.map(function(d){return d.count})); if(max===0) max=1;
-    document.getElementById('dailyChart').innerHTML=days.map(function(d){return '<div class="bar" style="height:'+(d.count/max*100)+'%"><div class="val">'+(d.count||'')+'</div><div class="lbl">'+d.label+'</div></div>'}).join('');
-}
-
-// ===== 日志 =====
-async function loadLogs(){
-    var r=await fetch('/api/logs'); var logs=await r.json();
-    document.getElementById('log').innerHTML=logs.map(function(l){return '<div class="log-line '+l.role+'"><span style="color:var(--accent)">['+l.role+']</span> '+l.content+'</div>'}).join('');
-}
-async function clearLogs(){ await fetch('/api/logs/clear',{method:'POST'}); document.getElementById('log').innerHTML=''; }
-
-// ===== 聊天 =====
-async function sendChat(){
-    var input=document.getElementById('chatInput'), msg=input.value.trim(); if(!msg) return;
-    var box=document.getElementById('chatBox');
-    box.innerHTML+='<div class="chat-msg user">'+msg+'</div>'; input.value='';
-    var loadingId='loading_'+Date.now();
-    box.innerHTML+='<div id="'+loadingId+'" class="chat-msg bot" style="color:var(--text2)">AI 思考中...</div>';
-    box.scrollTop=box.scrollHeight;
-    try{
-        var controller=new AbortController(), timeout=setTimeout(function(){controller.abort()},35000);
-        var r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message:msg}),signal:controller.signal});
-        clearTimeout(timeout); var d=await r.json();
-        var loadingEl=document.getElementById(loadingId); if(loadingEl) loadingEl.remove();
-        box.innerHTML+='<div class="chat-msg bot">'+d.reply+'</div>';
-    }catch(e){ var loadingEl=document.getElementById(loadingId); if(loadingEl) loadingEl.textContent='请求超时，请重试~'; }
-    box.scrollTop=box.scrollHeight;
-}
-
-// ===== 配置 =====
-async function loadAgentConfig(){
-    var r=await fetch('/api/config'); var d=await r.json();
-    document.getElementById('llm_provider').value=d.llm_provider||'deepseek';
-    document.getElementById('llm_api_key').value=d.llm_api_key||'';
-    document.getElementById('llm_main_model').value=d.llm_main_model||'';
-    document.getElementById('llm_sub_model').value=d.llm_sub_model||'';
-    document.getElementById('llm_custom_api_base').value=d.llm_custom_api_base||'';
-    onProviderChange();
-    document.getElementById('main_persona').value=d.main_persona||'';
-    document.getElementById('sub_persona').value=d.sub_persona||'';
-    var emb=d.embedding||{};
-    document.getElementById('emb_api_base').value=emb.api_base||'';
-    document.getElementById('emb_api_key').value=emb.api_key||'';
-    document.getElementById('emb_model').value=emb.model||'';
-    var rerank=d.rerank||{};
-    document.getElementById('rerank_api_base').value=rerank.api_base||'';
-    document.getElementById('rerank_api_key').value=rerank.api_key||'';
-    document.getElementById('rerank_model').value=rerank.model||'';
-    document.getElementById('rerank_local_url').value=rerank.local_url||'';
-    var behavior=d.behavior||{};
-    document.getElementById('proactive').checked=behavior.proactive||false;
-    document.getElementById('group_at_only').checked=behavior.group_at_only!==false;
-    var mm=d.multimodal||{};
-    document.getElementById('multimodal_enabled').checked=mm.enabled||false;
-    document.getElementById('mm_provider').value=mm.provider||'';
-    document.getElementById('mm_api_key').value=mm.api_key||'';
-    document.getElementById('mm_model').value=mm.model||'';
-    var tts=d.tts||{};
-    document.getElementById('tts_enabled').checked=tts.enabled||false;
-    document.getElementById('tts_provider').value=tts.provider||'fish';
-    document.getElementById('tts_fish_api_key').value=tts.fish_api_key||'';
-    document.getElementById('tts_fish_voice').value=tts.fish_voice||'default';
-    document.getElementById('tts_edge_voice').value=tts.edge_voice||'zh-CN-XiaoxiaoNeural';
-    document.getElementById('tts_openai_model').value=tts.openai_tts_model||'tts-1';
-    document.getElementById('tts_openai_voice').value=tts.openai_tts_voice||'alloy';
-    document.getElementById('tts_vits_api').value=tts.vits_api||'';
-    document.getElementById('tts_speed').value=tts.speed||1.0;
-    toggleTtsProvider();
-    var cf=d.content_filter||{};
-    document.getElementById('cf_enabled').checked=cf.enabled||false;
-    document.getElementById('cf_mode').value=cf.mode||'keyword';
-    document.getElementById('cf_block_words').value=(cf.block_words||[]).join(',');
-    document.getElementById('cf_ai_base').value=cf.ai_provider||'';
-    document.getElementById('cf_ai_key').value=cf.ai_api_key||'';
-    document.getElementById('cf_ai_model').value=cf.ai_model||'omni-moderation-latest';
-    toggleCfMode();
-    var stt=d.stt||{};
-    document.getElementById('stt_enabled').checked=stt.enabled||false;
-    document.getElementById('stt_api_base').value=stt.api_base||'';
-    document.getElementById('stt_api_key').value=stt.api_key||'';
-    document.getElementById('stt_model').value=stt.model||'whisper-1';
-    var l2d=d.live2d||{};
-    document.getElementById('live2d_enabled').checked=l2d.enabled||false;
-    document.getElementById('live2d_model_name').value=l2d.model_name||'';
-    document.getElementById('live2d_model_path').value=l2d.model_path||'';
-    document.getElementById('live2d_scale').value=l2d.scale||1.0;
-    document.getElementById('live2d_x_offset').value=l2d.x_offset||0;
-    document.getElementById('live2d_y_offset').value=l2d.y_offset||0;
-    var vrm=d.vrm||{};
-    document.getElementById('vrm_enabled').checked=vrm.enabled||false;
-    document.getElementById('vrm_model_path').value=vrm.model_path||'';
-    document.getElementById('vrm_scale').value=vrm.scale||1.0;
-    document.getElementById('vrm_x_offset').value=vrm.x_offset||0;
-    document.getElementById('vrm_y_offset').value=vrm.y_offset||0;
-    var pm=d.plugin_market||{};
-    document.getElementById('plugin_market_enabled').checked=pm.enabled||false;
-    document.getElementById('plugin_market_url').value=pm.repo_url||'';
-    var perm=d.permissions||{};
-    document.getElementById('admin_users').value=(perm.admin_users||[]).join(',');
-    document.getElementById('blacklist_users').value=(perm.blacklist_users||[]).join(',');
-    var adapters=d.adapters||{};
-    document.getElementById('onebot_ws_url').value=adapters.onebot_ws_url||'';
-    var tg=d.telegram||{};
-    document.getElementById('tg_token').value=tg.bot_token||'';
-    var liveCfg=d.live||{};
-    document.getElementById('live_enabled').checked=liveCfg.enabled||false;
-    document.getElementById('live_topic').value=liveCfg.topic||'';
-    document.getElementById('sister_name').value=liveCfg.sister_name||'小莓';
-    document.getElementById('sister_persona').value=liveCfg.sister_persona||'';
-    document.getElementById('danmaku_retention').value=liveCfg.danmaku_retention||5;
-    document.getElementById('context_rounds').value=liveCfg.context_rounds||6;
-    document.getElementById('reply_max_length').value=liveCfg.reply_max_length||50;
-    document.getElementById('live_rtmp_url').value=liveCfg.rtmp_url||'';
-    document.getElementById('live_rtmp_key').value=liveCfg.rtmp_key||'';
-    document.getElementById('live_ffmpeg_path').value=liveCfg.ffmpeg_path||'ffmpeg';
-    var bili=d.bilibili_live||{};
-    document.getElementById('bili_admin_users').value=(bili.admin_users||[]).join(',');
-    document.getElementById('bili_blacklist_users').value=(bili.blacklist_users||[]).join(',');
-    var vmc=d.vmc||{};
-    document.getElementById('vmc_enabled').checked=vmc.enabled!==false;
-    document.getElementById('vmc_ip').value=vmc.ip||'127.0.0.1';
-    document.getElementById('vmc_port').value=vmc.port||39539;
-    toggleVmcConfig();
-    toggleLiveConfig();
-}
-
-async function saveAgentConfig(){
-    var data={
-        llm_provider:document.getElementById('llm_provider').value,
-        llm_api_key:document.getElementById('llm_api_key').value,
-        llm_main_model:document.getElementById('llm_main_model').value,
-        llm_sub_model:document.getElementById('llm_sub_model').value,
-        llm_custom_api_base:document.getElementById('llm_custom_api_base').value,
-        main_persona:document.getElementById('main_persona').value,
-        sub_persona:document.getElementById('sub_persona').value,
-        embedding:{api_base:document.getElementById('emb_api_base').value,api_key:document.getElementById('emb_api_key').value,model:document.getElementById('emb_model').value},
-        rerank:{api_base:document.getElementById('rerank_api_base').value,api_key:document.getElementById('rerank_api_key').value,model:document.getElementById('rerank_model').value,local_url:document.getElementById('rerank_local_url').value},
-        behavior:{proactive:document.getElementById('proactive').checked,group_at_only:document.getElementById('group_at_only').checked},
-        multimodal:{enabled:document.getElementById('multimodal_enabled').checked,provider:document.getElementById('mm_provider').value,api_key:document.getElementById('mm_api_key').value,model:document.getElementById('mm_model').value},
-        tts:{enabled:document.getElementById('tts_enabled').checked,provider:document.getElementById('tts_provider').value,
-             fish_api_key:document.getElementById('tts_fish_api_key').value,fish_voice:document.getElementById('tts_fish_voice').value,
-             edge_voice:document.getElementById('tts_edge_voice').value,vits_api:document.getElementById('tts_vits_api').value,
-             openai_tts_model:document.getElementById('tts_openai_model').value,openai_tts_voice:document.getElementById('tts_openai_voice').value,
-             speed:parseFloat(document.getElementById('tts_speed').value)||1.0},
-        content_filter:{enabled:document.getElementById('cf_enabled').checked,mode:document.getElementById('cf_mode').value,
-                       block_words:document.getElementById('cf_block_words').value.split(',').map(function(s){return s.trim()}).filter(Boolean),
-                       ai_provider:document.getElementById('cf_ai_base').value,ai_api_key:document.getElementById('cf_ai_key').value,ai_model:document.getElementById('cf_ai_model').value},
-        stt:{enabled:document.getElementById('stt_enabled').checked,api_base:document.getElementById('stt_api_base').value,api_key:document.getElementById('stt_api_key').value,model:document.getElementById('stt_model').value},
-        live2d:{enabled:document.getElementById('live2d_enabled').checked,model_name:document.getElementById('live2d_model_name').value,model_path:document.getElementById('live2d_model_path').value,scale:parseFloat(document.getElementById('live2d_scale').value)||1.0,x_offset:parseInt(document.getElementById('live2d_x_offset').value)||0,y_offset:parseInt(document.getElementById('live2d_y_offset').value)||0},
-        vrm:{enabled:document.getElementById('vrm_enabled').checked,model_path:document.getElementById('vrm_model_path').value,scale:parseFloat(document.getElementById('vrm_scale').value)||1.0,x_offset:parseInt(document.getElementById('vrm_x_offset').value)||0,y_offset:parseInt(document.getElementById('vrm_y_offset').value)||0},
-        permissions:{admin_users:document.getElementById('admin_users').value.split(',').map(function(s){return s.trim()}).filter(Boolean),
-                     blacklist_users:document.getElementById('blacklist_users').value.split(',').map(function(s){return s.trim()}).filter(Boolean)},
-        plugin_market:{enabled:document.getElementById('plugin_market_enabled').checked,repo_url:document.getElementById('plugin_market_url').value},
-        adapters:{onebot_ws_url:document.getElementById('onebot_ws_url').value},
-        telegram:{enabled:document.getElementById('tg_token').value!=='',bot_token:document.getElementById('tg_token').value},
-        live:{enabled:document.getElementById('live_enabled').checked,topic:document.getElementById('live_topic').value,
-              sister_name:document.getElementById('sister_name').value,sister_persona:document.getElementById('sister_persona').value,
-              danmaku_retention:parseInt(document.getElementById('danmaku_retention').value)||5,context_rounds:parseInt(document.getElementById('context_rounds').value)||6,reply_max_length:parseInt(document.getElementById('reply_max_length').value)||50,
-              rtmp_url:document.getElementById('live_rtmp_url').value,rtmp_key:document.getElementById('live_rtmp_key').value,ffmpeg_path:document.getElementById('live_ffmpeg_path').value||'ffmpeg'},
-        bilibili_live:{admin_users:document.getElementById('bili_admin_users').value.split(',').map(s=>s.trim()).filter(Boolean),
-                       blacklist_users:document.getElementById('bili_blacklist_users').value.split(',').map(s=>s.trim()).filter(Boolean)},
-        vmc:{enabled:document.getElementById('vmc_enabled').checked,
-             ip:document.getElementById('vmc_ip').value.trim(),
-             port:parseInt(document.getElementById('vmc_port').value)||39539}
-    };
-    await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-    alert('配置已保存');
-}
-
-async function reloadConfig(){
-    var r=await fetch('/api/config/reload',{method:'POST'});
-    var d=await r.json();
-    alert(d.status==='ok'?'配置已重载':'重载失败');
-}
-
-// ===== 直播 =====
-async function startLive(){ var t=document.getElementById('live_topic').value; var r=await fetch('/api/live/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic:t})}); var d=await r.json(); alert(d.message||'已开播'); updateLiveStatus(); }
-async function endLive(){ var r=await fetch('/api/live/stop',{method:'POST'}); var d=await r.json(); alert(d.message||'已下播'); updateLiveStatus(); }
-async function switchSis(){ var r=await fetch('/api/live/switch_sis',{method:'POST'}); var d=await r.json(); alert(d.message||'已切换'); updateLiveStatus(); }
-async function switchSister(){ var r=await fetch('/api/live/switch_sister',{method:'POST'}); var d=await r.json(); alert(d.message||'已切换'); updateLiveStatus(); }
-async function updateLiveStatus(){ var r=await fetch('/api/live/status'); var d=await r.json();
-    document.getElementById('liveStatusText').textContent=d.status==='offline'?'离线':d.status==='sis'?'妹妹直播中':'姐姐直播中';
-    document.getElementById('liveViewers').textContent=d.viewers; document.getElementById('liveLikes').textContent=d.likes;
-}
-async function startLiveFromPage(){ var topic=document.getElementById('live_topic').value; var withStream=document.getElementById('live_with_stream').checked; var r=await fetch('/api/live/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({topic:topic,stream:withStream})}); var d=await r.json(); alert(d.message||'已开播'); updateLiveStatus2(); }
-async function endLiveFromPage(){ var r=await fetch('/api/live/stop',{method:'POST'}); var d=await r.json(); alert(d.message||'已下播'); updateLiveStatus2(); }
-async function switchSisFromPage(){ var r=await fetch('/api/live/switch_sis',{method:'POST'}); var d=await r.json(); alert(d.message||'已切换'); updateLiveStatus2(); }
-async function switchSisterFromPage(){ var r=await fetch('/api/live/switch_sister',{method:'POST'}); var d=await r.json(); alert(d.message||'已切换'); updateLiveStatus2(); }
-async function updateLiveStatus2(){ var r=await fetch('/api/live/status'); var d=await r.json();
-    document.getElementById('liveStatusText2').textContent=d.status==='offline'?'离线':d.status==='sis'?'妹妹直播中':'姐姐直播中';
-    document.getElementById('liveViewers2').textContent=d.viewers; document.getElementById('liveLikes2').textContent=d.likes;
-    var history=d.history||[]; var logHtml='';
-    history.forEach(function(h){ var role=h.role==='host'?'▣':'▫'; var name=h.name||h.user_name||''; logHtml+='<div style="margin-bottom:4px;">'+role+' <b>'+name+'</b>: '+h.content+'</div>'; });
-    document.getElementById('liveDanmakuLog').innerHTML=logHtml||'暂无弹幕';
-}
-async function saveBiliConfig(){
-    var r=await fetch('/api/config'); var c=await r.json(); c.bilibili_live=c.bilibili_live||{};
-    c.bilibili_live.room_id=document.getElementById('bili_room_id').value;
-    c.bilibili_live.cookie=document.getElementById('bili_cookie').value;
-    c.bilibili_live.uid=document.getElementById('bili_uid').value;
-    c.bilibili_live.admin_users=document.getElementById('bili_admin_users').value.split(',').map(s=>s.trim()).filter(Boolean);
-    c.bilibili_live.blacklist_users=document.getElementById('bili_blacklist_users').value.split(',').map(s=>s.trim()).filter(Boolean);
-    await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)});
-    alert('B站配置已保存，请重启框架使直播适配器生效');
-}
-async function loadBiliConfig(){
-    var r=await fetch('/api/config'); var d=await r.json(); var b=d.bilibili_live||{};
-    document.getElementById('bili_room_id').value=b.room_id||'';
-    document.getElementById('bili_cookie').value=b.cookie||'';
-    document.getElementById('bili_uid').value=b.uid||'';
-    document.getElementById('bili_admin_users').value=(b.admin_users||[]).join(',');
-    document.getElementById('bili_blacklist_users').value=(b.blacklist_users||[]).join(',');
-}
-async function saveLiveStreamConfig(){
-    var r=await fetch('/api/config'); var c=await r.json(); c.live=c.live||{};
-    c.live.rtmp_url=document.getElementById('live_rtmp_url').value;
-    c.live.rtmp_key=document.getElementById('live_rtmp_key').value;
-    c.live.ffmpeg_path=document.getElementById('live_ffmpeg_path').value||'ffmpeg';
-    await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(c)});
-    alert('推流配置已保存');
-}
-
-// ===== 插件 =====
-async function loadPluginCards(){
-    var r=await fetch('/api/plugins'); var plugins=await r.json(); var html='';
-    plugins.forEach(function(p){
-        html+='<div class="plugin-card"><details><summary>'+p.name+' '+(p.has_event_handler?'▣':'▣')+' '+(p.has_schedule?'○':'')+'</summary><div style="margin-top:12px;">'+renderConfigForm(p)+'</div></details></div>';
-    });
-    document.getElementById('pluginCards').innerHTML=html||'<p>暂无插件</p>';
-}
-function renderConfigForm(plugin){
-    if(!plugin.config_schema) return '<p>此插件无配置项</p>';
-    var form='', schema=plugin.config_schema, config=plugin.config||{};
-    for(var key in schema.properties||{}){
-        var prop=schema.properties[key], label=prop.title||key, value=config[key]!==undefined?config[key]:(prop.default||'');
-        if(prop.type==='boolean') form+='<label><input type="checkbox" id="cfg_'+plugin.name+'_'+key+'" '+(value?'checked':'')+'> '+label+'</label>';
-        else form+='<label>'+label+'</label><input id="cfg_'+plugin.name+'_'+key+'" value="'+value+'">';
-    }
-    form+='<button class="btn sm" onclick="savePluginConfig(\''+plugin.name+'\')">保存</button>';
-    return form;
-}
-async function savePluginConfig(name){
-    var r=await fetch('/api/plugins/'+name+'/config'); var d=await r.json();
-    var schema=d.schema, config={};
-    for(var key in schema.properties){ var el=document.getElementById('cfg_'+name+'_'+key); config[key]=el.type==='checkbox'?el.checked:el.value; }
-    await fetch('/api/plugins/'+name+'/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(config)});
-    alert('配置已保存');
-}
-async function uploadPlugin(){
-    var file=document.getElementById('pluginZip').files[0]; if(!file){ alert('请选择 ZIP 文件'); return; }
-    var fd=new FormData(); fd.append('file',file);
-    var resp=await fetch('/api/plugins/upload',{method:'POST',body:fd}); var result=await resp.json();
-    var msg=document.getElementById('uploadMsg');
-    if(resp.ok){ msg.innerHTML='<span style="color:var(--green)">已安装</span>'; document.getElementById('pluginZip').value=''; loadPluginCards(); }
-    else msg.innerHTML='<span style="color:var(--red)">'+result.error+'</span>';
-}
-async function createPlugin(){
-    var name=document.getElementById('newPluginName').value.trim(); if(!name){ alert('请输入插件名'); return; }
-    var r=await fetch('/api/plugins/scaffold',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:name,description:''})});
-    var d=await r.json(); alert(d.status==='ok'?'插件 '+name+'.py 已创建':d.error); loadPluginCards();
-}
-
-// ===== 知识库 =====
-async function loadKnowledge(){
-    var r=await fetch('/api/knowledge'); var docs=await r.json(); var html='';
-    docs.forEach(function(d){
-        html+='<div class="plugin-card"><details><summary>│ '+d.title+' <span style="font-size:0.7rem;color:var(--text2)">'+(d.tags||[]).map(function(t){return '#'+t}).join(' ')+'</span></summary><p style="margin-top:8px;white-space:pre-wrap;">'+d.content+'</p><button class="btn sm ghost" onclick="deleteKnowledge(\''+d.file+'\')" style="margin-top:8px;">× 删除</button></details></div>';
-    });
-    document.getElementById('knowledgeList').innerHTML=html||'<p>暂无知识</p>';
-}
-async function addKnowledge(){
-    var title=document.getElementById('kbTitle').value.trim(), content=document.getElementById('kbContent').value.trim(), tags=document.getElementById('kbTags').value.trim();
-    if(!title||!content){ alert('标题和内容不能为空'); return; }
-    var r=await fetch('/api/knowledge',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({title:title,content:content,tags:tags})}); var d=await r.json();
-    if(d.status==='ok'){ alert('添加成功'); document.getElementById('kbTitle').value=''; document.getElementById('kbContent').value=''; document.getElementById('kbTags').value=''; loadKnowledge(); }
-    else alert(d.error);
-}
-async function deleteKnowledge(fname){ if(!confirm('确定删除？'))return; await fetch('/api/knowledge/'+fname,{method:'DELETE'}); loadKnowledge(); }
-
-// ===== VMC 测试 =====
-async function testVmcConnection(){
-    var ip=document.getElementById('vmc_ip').value.trim();
-    var port=parseInt(document.getElementById('vmc_port').value)||39539;
-    var resultEl=document.getElementById('vmc_test_result');
-    resultEl.textContent='│ 测试中...'; resultEl.style.color='var(--text2)';
-    try{
-        var resp=await fetch('/api/vmc/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ip:ip,port:port})});
-        var data=await resp.json();
-        if(data.success){ resultEl.textContent='● 连接成功！'; resultEl.style.color='var(--green)'; }
-        else { resultEl.textContent='× '+data.message; resultEl.style.color='var(--red)'; }
-    }catch(e){ resultEl.textContent='× 测试失败: '+e.message; resultEl.style.color='var(--red)'; }
-}
-
-// ===== Minecraft 游戏 =====
-async function loadMinecraftConfig(){
-    var r=await fetch('/api/minecraft/config'); var d=await r.json();
-    document.getElementById('mc_enabled').checked=d.enabled;
-    document.getElementById('mc_host').value=d.host;
-    document.getElementById('mc_port').value=d.port;
-    document.getElementById('mc_username').value=d.username;
-    document.getElementById('mc_auth').value=d.auth;
-    toggleMcConfig();
-}
-function toggleMcConfig(){
-    var p=document.getElementById('mcConfigPanel');
-    p.style.display=document.getElementById('mc_enabled').checked?'block':'none';
-}
-async function saveMinecraftConfig(){
-    var data={
-        enabled:document.getElementById('mc_enabled').checked,
-        host:document.getElementById('mc_host').value.trim(),
-        port:parseInt(document.getElementById('mc_port').value)||25565,
-        username:document.getElementById('mc_username').value.trim()||'MyBot_AI',
-        auth:document.getElementById('mc_auth').value
-    };
-    var r=await fetch('/api/minecraft/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
-    var result=await r.json();
-    document.getElementById('mcConfigStatus').textContent=result.status==='ok'?'● 已保存':'× 失败';
-}
-async function loadPackList(){
-    var r=await fetch('/api/minecraft/packs'); var packs=await r.json(); var html='';
-    if(packs.length===0) html='<p>暂无整合包</p>';
-    else{
-        packs.forEach(function(p){
-            html+='<div class="game-pack-item"><span>'+p.name+' ('+(p.size/1024/1024).toFixed(1)+' MB)</span><button class="btn sm ghost" onclick="deletePack(\''+p.name+'\')">× 删除</button></div>';
-        });
-    }
-    document.getElementById('packList').innerHTML=html;
-}
-async function uploadPack(){
-    var fileInput=document.getElementById('packUpload');
-    if(!fileInput.files.length){ alert('请选择 ZIP 文件'); return; }
-    var fd=new FormData(); fd.append('file',fileInput.files[0]);
-    var r=await fetch('/api/minecraft/packs',{method:'POST',body:fd});
-    var result=await r.json();
-    if(r.ok){ alert('上传成功'); loadPackList(); } else { alert('失败：'+result.error); }
-}
-async function deletePack(name){
-    if(!confirm('确定删除 '+name+' ？')) return;
-    var r=await fetch('/api/minecraft/packs/'+name,{method:'DELETE'});
-    if(r.ok){ loadPackList(); } else { alert('删除失败'); }
-}
-async function updateMcBridgeStatus(){
-    var r=await fetch('/api/minecraft/config'); // 仅为示例
-    document.getElementById('mcBridgeCount').textContent='（待实现）';
-}
-function refreshMcBridgeStatus(){ updateMcBridgeStatus(); }
-
-// ===== 新增：Minecraft 实时状态更新 =====
-async function updateMcStatus(){
-    try {
-        var r = await fetch('/api/minecraft/status');
-        var data = await r.json();
-        if (data.error) {
-            document.getElementById('mc_coord').textContent = '未连接';
-            document.getElementById('mc_health').textContent = '-';
-            document.getElementById('mc_food').textContent = '-';
-            document.getElementById('mc_gamemode').textContent = '-';
-            document.getElementById('mc_players').textContent = '-';
-            document.getElementById('mc_connected').textContent = '×';
-            return;
-        }
-        var pos = data.position || [0,0,0];
-        document.getElementById('mc_coord').textContent = `${pos[0].toFixed(1)}, ${pos[1].toFixed(1)}, ${pos[2].toFixed(1)}`;
-        document.getElementById('mc_health').textContent = data.health || '-';
-        document.getElementById('mc_food').textContent = data.food || '-';
-        document.getElementById('mc_gamemode').textContent = data.game_mode || '-';
-        var players = (data.nearby_players || []).map(p => p.name).join(', ') || '无';
-        document.getElementById('mc_players').textContent = players;
-        document.getElementById('mc_connected').textContent = data.connected ? '●' : '×';
-    } catch(e) {
-        console.warn('获取 Minecraft 状态失败', e);
-    }
-}
-
-// ===== 初始化 =====
-var savedTheme=localStorage.getItem('mybot_theme')||'light'; theme=savedTheme;
-document.body.classList.toggle('dark-mode',savedTheme==='dark');
-loadProviders();
-loadStatus();
-loadAgentConfig();
-loadLogs();
-
-setInterval(loadStatus,3000);
-setInterval(loadLogs,2000);
-setInterval(updateLiveStatus,5000);
-setInterval(updateLiveStatus2,3000);
-setInterval(function(){ if(currentTab==='plugins') loadPluginCards(); },5000);
-setInterval(function(){ if(currentTab==='stats') loadStats(); },3000);
-setInterval(function(){ if(currentTab==='game'){ loadPackList(); updateMcBridgeStatus(); updateMcStatus(); } },10000);
-
-// ===== 背景动画 =====
-var bgBlur=document.getElementById('bgBlur');
-var mx=innerWidth/2, my=innerHeight/2;
-document.addEventListener('mousemove',function(e){ mx=e.clientX; my=e.clientY; });
-function anim(){
-    bgBlur.style.background='radial-gradient(ellipse at '+(mx/innerWidth*100)+'% '+(my/innerHeight*100)+'%, rgba(167,139,250,0.2) 0%, transparent 60%), radial-gradient(ellipse at '+((mx/innerWidth*100+20)%100)+'% '+((my/innerHeight*100-15)%100)+'%, rgba(52,211,153,0.12) 0%, transparent 50%), radial-gradient(ellipse at '+((mx/innerWidth*100-15)%100)+'% '+((my/innerHeight*100+20)%100)+'%, rgba(248,113,113,0.12) 0%, transparent 50%)';
-    requestAnimationFrame(anim);
-}
-anim();
-</script>
-</body>
-</html>"""
+DASHBOARD_TEMPLATE = Path(__file__).resolve().parent.parent / "templates" / "dashboard.html"
 
 @app.get("/login", response_class=HTMLResponse)
 def login_page():
@@ -2209,7 +1434,7 @@ def logout():
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
-    return HTMLResponse(HTML_CONTENT)
+    return HTMLResponse(DASHBOARD_TEMPLATE.read_text(encoding="utf-8"))
 
 # ============================================================
 # 启动入口

@@ -1,5 +1,6 @@
 import json
 import asyncio
+import re
 import websockets
 from typing import Optional
 from core.adapter import Adapter
@@ -57,7 +58,7 @@ class OneBotAdapter(Adapter):
             )
         elif msg_type == "group":
             group_id = str(data.get("group_id", ""))
-            at_bot = "[CQ:at,qq=" in raw_msg
+            at_bot = self._is_at_bot(data, raw_msg)
             return GroupMessageEvent(
                 type=EventType.MESSAGE_GROUP,
                 platform=self.platform_name,
@@ -70,6 +71,25 @@ class OneBotAdapter(Adapter):
                 adapter=self
             )
         return None
+
+    @staticmethod
+    def _is_at_bot(data: dict, raw_message: str) -> bool:
+        self_id = str(data.get("self_id") or "")
+        if not self_id:
+            return False
+        segments = data.get("message")
+        if isinstance(segments, list):
+            return any(
+                isinstance(segment, dict)
+                and segment.get("type") == "at"
+                and isinstance(segment.get("data"), dict)
+                and str(segment["data"].get("qq", "")) == self_id
+                for segment in segments
+            )
+        # 兼容字符串消息；完整匹配 QQ 号，避免把 @其他人或 @全体当作 @机器人。
+        return bool(re.search(
+            rf"\[CQ:at,qq={re.escape(self_id)}(?:,[^\]]*)?\]", raw_message
+        ))
 
     async def send_message(self, target: str, message: str):
         if target.startswith("private_"):

@@ -1,133 +1,33 @@
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
 <head>
-    <meta charset="utf-8">
-    <title>VRM VMC Viewer</title>
-    <style>
-        body { margin: 0; overflow: hidden; background: #333; }
-        canvas { display: block; }
-        #info { position: absolute; top: 10px; left: 10px; color: white; font-family: Arial; background: rgba(0,0,0,0.6); padding: 6px 12px; border-radius: 4px; }
-    </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MyBot · VRM 展示</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; color-scheme: dark; }
+    body { background: radial-gradient(ellipse at 50% 80%, #35372e, #191b1b 70%); color: #eceee8; font: 14px 'Segoe UI','Microsoft YaHei',sans-serif; }
+    body.embedded { background: transparent; }
+    canvas { display: block; width: 100%; height: 100%; outline: none; touch-action: none; }
+    #info { position: absolute; top: 18px; left: 18px; right: 18px; pointer-events: none; display: flex; gap: 12px; align-items: center; }
+    #info strong { background: #eddf4b; color: #191b1b; padding: 8px 12px; letter-spacing: .08em; }
+    #status { padding: 8px 12px; background: #1b1d1de8; border: 1px solid #ffffff25; }
+    .embedded #info { display: none; }
+    #help { position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%); color: #b7bab2; white-space: nowrap; }
+    .embedded #help { display: none; }
+  </style>
+  <script type="importmap">
+  {"imports": {
+    "three": "/static/vendor/three/three.module.js",
+    "three/addons/": "/static/vendor/three/addons/",
+    "@pixiv/three-vrm": "/static/vendor/three-vrm/three-vrm.module.js"
+  }}
+  </script>
 </head>
 <body>
-    <div id="info">加载中...</div>
-    <script type="importmap">
-    {
-        "imports": {
-            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
-            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
-            "@pixiv/three-vrm": "https://unpkg.com/@pixiv/three-vrm@2.0.0/lib/three-vrm.module.js"
-        }
-    }
-    </script>
-    <script type="module">
-        import * as THREE from 'three';
-        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-        import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
-
-        const scene = new THREE.Scene();
-        scene.background = new THREE.Color(0x333333);
-
-        const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 20);
-        camera.position.set(0, 1.2, 2.5);
-
-        const renderer = new THREE.WebGLRenderer({ antialias: true });
-        renderer.setSize(window.innerWidth, window.innerHeight);
-        renderer.setPixelRatio(window.devicePixelRatio);
-        document.body.appendChild(renderer.domElement);
-
-        const controls = new OrbitControls(camera, renderer.domElement);
-        controls.target.set(0, 1.0, 0);
-        controls.update();
-
-        const light = new THREE.DirectionalLight(0xffffff, 1.0);
-        light.position.set(1, 2, 1);
-        scene.add(light);
-        scene.add(new THREE.AmbientLight(0x404060));
-
-        let vrm = null;
-        const loader = new THREE.GLTFLoader();
-        loader.register((parser) => new VRMLoaderPlugin(parser));
-
-        // 使用你 config/agents.yaml 里配置的 vrm.model_path
-        const vrmPath = '/static/vrm/Chocolat.vrm';
-        loader.load(
-            vrmPath,
-            (gltf) => {
-                VRMUtils.removeUnnecessaryVertices(gltf.scene);
-                VRMUtils.removeUnnecessaryJoints(gltf.scene);
-                vrm = gltf.userData.vrm;
-                scene.add(vrm.scene);
-                document.getElementById('info').textContent = '✅ 模型已加载，等待 VMC 数据...';
-            },
-            (progress) => {
-                const pct = Math.round((progress.loaded / progress.total) * 100);
-                document.getElementById('info').textContent = `⏳ 加载中 ${pct}%`;
-            },
-            (error) => {
-                console.error(error);
-                document.getElementById('info').textContent = '❌ 模型加载失败';
-            }
-        );
-
-        const ws = new WebSocket(`ws://${window.location.host}/ws/vmc`);
-
-        ws.onopen = () => {
-            console.log('WebSocket connected');
-            document.getElementById('info').textContent = '🔗 已连接，等待 VMC 数据...';
-        };
-
-        ws.onmessage = (event) => {
-            if (!vrm) return;
-            try {
-                const data = JSON.parse(event.data);
-                if (data.type === 'bone') {
-                    const bone = vrm.humanoid.getBoneNode(data.name);
-                    if (bone) {
-                        if (data.position && data.name === 'Hips') {
-                            bone.position.set(data.position[0], data.position[1], data.position[2]);
-                        }
-                        if (data.rotation) {
-                            bone.quaternion.set(data.rotation[0], data.rotation[1], data.rotation[2], data.rotation[3]);
-                        }
-                    }
-                } else if (data.type === 'blendshape') {
-                    const expr = vrm.expressionManager?.getExpression(data.name);
-                    if (expr) {
-                        expr.value = data.weight;
-                    }
-                }
-            } catch (e) {
-                console.warn('解析数据错误', e);
-            }
-        };
-
-        ws.onerror = (err) => {
-            console.error('WebSocket error', err);
-            document.getElementById('info').textContent = '❌ WebSocket 错误';
-        };
-
-        ws.onclose = () => {
-            console.log('WebSocket closed');
-            document.getElementById('info').textContent = '🔁 断开，尝试重连...';
-            setTimeout(() => location.reload(), 3000);
-        };
-
-        function animate() {
-            requestAnimationFrame(animate);
-            if (vrm) {
-                vrm.update(0);
-            }
-            controls.update();
-            renderer.render(scene, camera);
-        }
-        animate();
-
-        window.addEventListener('resize', () => {
-            camera.aspect = window.innerWidth / window.innerHeight;
-            camera.updateProjectionMatrix();
-            renderer.setSize(window.innerWidth, window.innerHeight);
-        });
-    </script>
+  <div id="info"><strong>MYBOT / VRM</strong><span id="status" role="status">正在准备渲染器…</span></div>
+  <div id="help">拖动旋转 · 滚轮缩放 · 右键平移</div>
+  <script type="module" src="/static/ui/vrm-viewer.js"></script>
 </body>
 </html>
