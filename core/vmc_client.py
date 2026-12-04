@@ -56,7 +56,8 @@ EXPRESSIONS: Dict[str, List[str]] = {
     "angry":     ["angry", "Angry", "mad", "Mad"],
     "sad":       ["sad", "Sad", "Sorrow", "sorrow", "cry", "Cry"],
     "surprised": ["surprised", "Surprised", "shock", "Shock", "wow", "Wow"],
-    "relaxed":   ["relaxed", "Relaxed", "Fun", "fun", "放松", "开心"],
+    # 注意：旧版这里还有 "开心"，在 all 模式下会把"放松"发到模型的"开心"形态键上
+    "relaxed":   ["relaxed", "Relaxed", "Fun", "fun", "放松"],
 
     # 扩展表情
     "excited":   ["excited", "Excited", "兴奋", "激动"],
@@ -85,6 +86,48 @@ VISEMES: Dict[str, List[str]] = {
     "sa": ["sa", "S", "Z"],                   # 齿龈音
     "rest": ["rest", "R"],                    # 休息/闭合
 }
+
+# ============= 输出名字风格 =============
+# VMC 协议里 Blend/Val 的名字就是接收端模型的 BlendShape/Expression 名。
+# 旧实现把每个逻辑表情的所有别名（A、aa、あ、ア……）全部发出去，
+# 一帧上百条消息；而且模型若同时有 "A" 和 "あ" 两套形态键，会被叠加两次导致嘴型夸张变形。
+# 现在按 vmc.blendshape_style 只发一套标准名字：
+#   vrm0（默认，VMC 协议/Warudo/VSeeFace 通用的 VRM0 预设名） / vrm1 / all（旧行为）
+VRM0_NAMES: Dict[str, str] = {
+    "neutral": "Neutral", "happy": "Joy", "angry": "Angry", "sad": "Sorrow",
+    "relaxed": "Fun", "surprised": "Surprised",
+    "aa": "A", "ih": "I", "ou": "U", "ee": "E", "oh": "O",
+    "blink": "Blink", "blinkLeft": "Blink_L", "blinkRight": "Blink_R",
+}
+VRM1_NAMES: Dict[str, str] = {
+    "neutral": "neutral", "happy": "happy", "angry": "angry", "sad": "sad",
+    "relaxed": "relaxed", "surprised": "surprised",
+    "aa": "aa", "ih": "ih", "ou": "ou", "ee": "ee", "oh": "oh",
+    "blink": "blink", "blinkLeft": "blinkLeft", "blinkRight": "blinkRight",
+}
+# 扩展表情在标准 VRM 模型上没有对应形态键，映射到最接近的标准表情
+EXPRESSION_FALLBACK: Dict[str, Tuple[str, float]] = {
+    "excited": ("happy", 1.0), "confused": ("surprised", 0.5), "disgusted": ("angry", 0.6),
+    "fearful": ("surprised", 0.8), "embarrassed": ("happy", 0.6), "proud": ("happy", 0.7),
+    "sleepy": ("relaxed", 0.8), "playful": ("happy", 0.8), "love": ("happy", 1.0),
+    "determined": ("angry", 0.4),
+}
+
+
+def euler_to_quat(x_deg: float, y_deg: float, z_deg: float) -> Tuple[float, float, float, float]:
+    """Unity 欧拉角（度，ZXY 顺序）转四元数 (x, y, z, w)，与 VMC 协议坐标系一致"""
+    hx, hy, hz = (math.radians(v) * 0.5 for v in (x_deg, y_deg, z_deg))
+    cx, sx = math.cos(hx), math.sin(hx)
+    cy, sy = math.cos(hy), math.sin(hy)
+    cz, sz = math.cos(hz), math.sin(hz)
+    # Unity: q = qy * qx * qz
+    qx = cy * sx * cz + sy * cx * sz
+    qy = sy * cx * cz - cy * sx * sz
+    qz = cy * cx * sz - sy * sx * cz
+    qw = cy * cx * cz + sy * sx * sz
+    n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) or 1.0
+    return (qx / n, qy / n, qz / n, qw / n)
+
 
 # 眨眼类型
 BLINKS: Dict[str, List[str]] = {
@@ -199,101 +242,72 @@ class ArmState:
 
 # ============= 手势定义 =============
 
-GESTURES: Dict[str, Dict[str, Tuple[float, ...]]] = {
-    # 基础姿势
+# 旧版把 (0.3, 0.8, 0.0) 这种数直接当作四元数的 x/y/z、w 固定为 1 发出去，
+# 既不是角度也没有归一化，接收端会把手臂扭成奇怪的角度。
+# 现在统一用"相对 T-Pose 的 Unity 欧拉角（度）"描述，发送前转换为归一化四元数。
+# VRM 模型在 Unity 中面朝 +Z：左臂沿 -X，右臂沿 +X。
+#   上臂 Z 轴：左臂 +、右臂 - 为向下放；肘部 Y 轴：左 +、右 - 为向前弯。
+# 角度因模型比例不同可能需要微调（agents.yaml 的 vmc.gesture_overrides 可覆盖）。
+GESTURES: Dict[str, Dict[str, Tuple[float, float, float]]] = {
+    # 自然站立：双臂放下、手肘微弯
     "neutral": {
-        "left_shoulder": (0.0, 0.0, 0.0),
-        "left_elbow": (0.0,),
-        "right_shoulder": (0.0, 0.0, 0.0),
-        "right_elbow": (0.0,),
+        "LeftUpperArm": (0, 0, 68), "LeftLowerArm": (0, 12, 0),
+        "RightUpperArm": (0, 0, -68), "RightLowerArm": (0, -12, 0),
     },
-    # 挥手
     "wave_left": {
-        "left_shoulder": (0.3, 0.8, 0.0),  # 举起左手
-        "left_elbow": (0.5,),
-        "right_shoulder": (0.0, 0.0, 0.0),
-        "right_elbow": (0.0,),
+        "LeftUpperArm": (0, 10, -20), "LeftLowerArm": (0, 20, -95),
+        "RightUpperArm": (0, 0, -68), "RightLowerArm": (0, -12, 0),
     },
     "wave_right": {
-        "left_shoulder": (0.0, 0.0, 0.0),
-        "left_elbow": (0.0,),
-        "right_shoulder": (-0.3, 0.8, 0.0),  # 举起右手
-        "right_elbow": (0.5,),
+        "LeftUpperArm": (0, 0, 68), "LeftLowerArm": (0, 12, 0),
+        "RightUpperArm": (0, -10, 20), "RightLowerArm": (0, -20, 95),
     },
     "wave_both": {
-        "left_shoulder": (0.3, 0.8, 0.0),
-        "left_elbow": (0.5,),
-        "right_shoulder": (-0.3, 0.8, 0.0),
-        "right_elbow": (0.5,),
+        "LeftUpperArm": (0, 10, -20), "LeftLowerArm": (0, 20, -95),
+        "RightUpperArm": (0, -10, 20), "RightLowerArm": (0, -20, 95),
     },
-    # 双手叉腰
     "hands_on_hips": {
-        "left_shoulder": (0.2, -0.3, 0.0),
-        "left_elbow": (1.0,),
-        "right_shoulder": (-0.2, -0.3, 0.0),
-        "right_elbow": (1.0,),
+        "LeftUpperArm": (0, -25, 55), "LeftLowerArm": (0, 110, 0),
+        "RightUpperArm": (0, 25, -55), "RightLowerArm": (0, -110, 0),
     },
-    # 双手合十
     "pray": {
-        "left_shoulder": (0.1, 0.3, 0.0),
-        "left_elbow": (0.8,),
-        "right_shoulder": (-0.1, 0.3, 0.0),
-        "right_elbow": (0.8,),
+        "LeftUpperArm": (0, 35, 70), "LeftLowerArm": (0, 115, 0),
+        "RightUpperArm": (0, -35, -70), "RightLowerArm": (0, -115, 0),
     },
-    # 举手提问
     "raise_hand": {
-        "left_shoulder": (0.0, 0.0, 0.0),
-        "left_elbow": (0.0,),
-        "right_shoulder": (-0.3, 1.0, 0.0),
-        "right_elbow": (0.2,),
+        "LeftUpperArm": (0, 0, 68), "LeftLowerArm": (0, 12, 0),
+        "RightUpperArm": (0, 0, 75), "RightLowerArm": (0, -10, 10),
     },
-    # 指向
     "point_left": {
-        "left_shoulder": (0.3, 0.3, 0.0),
-        "left_elbow": (0.3,),
-        "right_shoulder": (0.0, 0.0, 0.0),
-        "right_elbow": (0.0,),
+        "LeftUpperArm": (0, 45, 10), "LeftLowerArm": (0, 10, 0),
+        "RightUpperArm": (0, 0, -68), "RightLowerArm": (0, -12, 0),
     },
     "point_right": {
-        "left_shoulder": (0.0, 0.0, 0.0),
-        "left_elbow": (0.0,),
-        "right_shoulder": (-0.3, 0.3, 0.0),
-        "right_elbow": (0.3,),
+        "LeftUpperArm": (0, 0, 68), "LeftLowerArm": (0, 12, 0),
+        "RightUpperArm": (0, -45, -10), "RightLowerArm": (0, -10, 0),
     },
-    # 交叉手臂
     "arms_crossed": {
-        "left_shoulder": (0.15, -0.2, 0.0),
-        "left_elbow": (1.0,),
-        "right_shoulder": (-0.15, -0.2, 0.0),
-        "right_elbow": (1.0,),
+        "LeftUpperArm": (0, 40, 65), "LeftLowerArm": (0, 125, 0),
+        "RightUpperArm": (0, -40, -65), "RightLowerArm": (0, -125, 0),
     },
-    # 跳舞动作
     "dance_up_left": {
-        "left_shoulder": (0.3, 1.0, 0.0),
-        "left_elbow": (0.3,),
-        "right_shoulder": (-0.1, -0.3, 0.0),
-        "right_elbow": (0.8,),
+        "LeftUpperArm": (0, 0, -60), "LeftLowerArm": (0, 0, -20),
+        "RightUpperArm": (0, 20, -55), "RightLowerArm": (0, -90, 0),
     },
     "dance_up_right": {
-        "left_shoulder": (0.1, -0.3, 0.0),
-        "left_elbow": (0.8,),
-        "right_shoulder": (-0.3, 1.0, 0.0),
-        "right_elbow": (0.3,),
+        "LeftUpperArm": (0, -20, 55), "LeftLowerArm": (0, 90, 0),
+        "RightUpperArm": (0, 0, 60), "RightLowerArm": (0, 0, 20),
     },
-    # 比心
     "heart_left": {
-        "left_shoulder": (0.15, 0.4, 0.0),
-        "left_elbow": (0.9,),
-        "right_shoulder": (0.0, 0.0, 0.0),
-        "right_elbow": (0.0,),
+        "LeftUpperArm": (0, 30, 40), "LeftLowerArm": (0, 100, -30),
+        "RightUpperArm": (0, 0, -68), "RightLowerArm": (0, -12, 0),
     },
     "heart_both": {
-        "left_shoulder": (0.15, 0.4, 0.0),
-        "left_elbow": (0.9,),
-        "right_shoulder": (-0.15, 0.4, 0.0),
-        "right_elbow": (0.9,),
+        "LeftUpperArm": (0, 30, 40), "LeftLowerArm": (0, 100, -30),
+        "RightUpperArm": (0, -30, -40), "RightLowerArm": (0, -100, 30),
     },
 }
+ARM_BONES = ("LeftUpperArm", "LeftLowerArm", "RightUpperArm", "RightLowerArm")
 
 
 # ============= 工具函数 =============
@@ -350,798 +364,480 @@ def clamp(value: float, min_val: float, max_val: float) -> float:
 
 class EnhancedVMCClient:
     """
-    增强版 VMC 客户端
-    参考 Neuro-sama 项目，实现更生动自然的虚拟形象控制
+    VMC 协议发送端（发给 Warudo / VSeeFace 等）。
+
+    设计要点（与旧版的区别）：
+    - 所有形态键按"逻辑名"维护目标值，每帧做指数平滑后按 blendshape_style 输出一套标准名字；
+    - 每帧发送"有变化的值，包括 0"，并每秒全量刷新一次。旧版跳过 0 值，
+      导致嘴巴、表情、眨眼一旦张开/出现就再也收不回来（接收端保留最后一个值）；
+    - 口型支持五元音混合权重（set_visemes），由音频分析驱动；
+    - 不再强制 Neutral=1（会和其他表情叠加）；
+    - 骨骼默认不发送（send_bones=False）：Warudo 自己的待机动画/动捕会控制身体，
+      我们只发几根骨骼反而会和它"抢"，出现抽搐、手臂瞬移。需要时再在配置里打开。
     """
 
     def __init__(
         self,
         ip: str = "127.0.0.1",
         port: int = 39539,
-        stream_hz: float = 60.0,  # 更高的刷新率
+        stream_hz: float = 60.0,
         enable_idle: bool = True,
         enable_breathing: bool = True,
         enable_blink: bool = True,
         enable_saccade: bool = True,
+        blendshape_style: str = "vrm0",
+        send_bones: bool = False,
+        expression_hold: float = 4.0,
+        gesture_overrides: Optional[dict] = None,
+        expression_names: Optional[dict] = None,
+        expression_weights: Optional[dict] = None,
+        talking_expression_scale: float = 0.7,
+        expression_tail: float = 1.5,
     ):
         self.ip = ip
-        self.port = port
-        self.stream_hz = stream_hz
-
-        # 功能开关
+        self.port = int(port)
+        self.stream_hz = float(stream_hz)
         self.enable_idle = enable_idle
         self.enable_breathing = enable_breathing
         self.enable_blink = enable_blink
         self.enable_saccade = enable_saccade
+        self.blendshape_style = (blendshape_style or "vrm0").lower()
+        self.send_bones = bool(send_bones)
+        self.expression_hold = float(expression_hold)
+        # 说话结束后表情再保持多久才回落（旧版从"设置时刻"起算 3~4 秒，长句说到一半表情就没了）
+        self.expression_tail = float(expression_tail)
+        # 说话时把表情压到这个比例：VRM0 的 Joy/Angry 等预设大多带嘴型，和 A/I/U/E/O 叠加会把嘴拉坏
+        self.talking_expression_scale = clamp(float(talking_expression_scale), 0.0, 1.0)
+        # 逻辑名 → 模型里的实际形态键名（可为列表），例如 {surprised: "Surprised"} 或 {happy: ["Joy", "Smile"]}
+        self.expression_names: Dict[str, List[str]] = {}
+        for k, v in (expression_names or {}).items():
+            names = [v] if isinstance(v, str) else [str(x) for x in (v or [])]
+            self.expression_names[str(k)] = names
+        # 每个表情的强度上限，例如 {angry: 0.7}
+        self.expression_weights: Dict[str, float] = {}
+        for k, v in (expression_weights or {}).items():
+            try:
+                self.expression_weights[str(k)] = clamp(float(v), 0.0, 1.0)
+            except (TypeError, ValueError):
+                pass
 
-        # OSC Socket
+        self.gestures = {k: dict(v) for k, v in GESTURES.items()}
+        for name, bones in (gesture_overrides or {}).items():
+            try:
+                self.gestures.setdefault(name, {}).update(
+                    {b: tuple(float(x) for x in rot) for b, rot in bones.items()})
+            except Exception as e:
+                logger.warning("[EnhancedVMC] gesture_overrides.%s 无效: %s", name, e)
+
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
-        # 状态管理
-        self.state: Dict[str, float] = {}
-        self._init_blendshapes()
-
-        # 动画状态
-        self.expression_state = ExpressionState()
-        self.viseme_state = VisemeState()
-        self.blink_state = BlinkState()
-        self.breath_state = BreathState()
-        self.idle_state = IdleState()
-        self.body_state = BodyState()
-        self.arm_state = ArmState()  # 新增：手臂状态
-
-        # 情绪历史 (用于平滑过渡)
-        self.emotion_history: List[EmotionType] = []
-        self.max_emotion_history = 5
-
-        # 口型队列 (用于平滑口型)
-        self.viseme_queue: List[Tuple[str, float]] = []  # (viseme, timestamp)
-        self.viseme_duration = 0.15  # 口型持续时间
-
-        # 线程同步
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._stream_thread: Optional[threading.Thread] = None
 
-        # 额外特性
-        self._talking = False  # 是否在说话
-        self._emotion_intensity = 1.0  # 情绪强度
-        self._custom_blendshapes: Dict[str, float] = {}  # 自定义形态键
-        self._arm_animations_enabled = True  # 手臂动画开关
+        # 逻辑状态：目标值与当前值
+        self._expr_target: Dict[str, float] = {k: 0.0 for k in EXPRESSIONS}
+        self._expr_value: Dict[str, float] = {k: 0.0 for k in EXPRESSIONS}
+        self._expr_name = "neutral"
+        self._expr_set_time = 0.0
+        self._expr_speed = 6.0  # 1/秒，表情交叉淡入淡出速度
 
-        # 初始化
-        self._reset_to_neutral()
-        self._start_stream()
+        self._vis_target: Dict[str, float] = {k: 0.0 for k in VISEMES}
+        self._vis_value: Dict[str, float] = {k: 0.0 for k in VISEMES}
+        self._vis_last_update = 0.0
+        self._talking = False
+        self._last_talk_time = 0.0
+        self._talk_mix = 0.0
 
-        print(f"[EnhancedVMC] 已连接到 {ip}:{port} @ {stream_hz}Hz")
-        print(f"[EnhancedVMC] 功能：idle={enable_idle}, breathing={enable_breathing}, blink={enable_blink}, saccade={enable_saccade}")
-
-    def _init_blendshapes(self):
-        """初始化所有 BlendShape"""
-        # 表情
-        for group in EXPRESSIONS.values():
-            for alias in group:
-                if alias not in self.state:
-                    self.state[alias] = 0.0
-
-        # 口型
-        for group in VISEMES.values():
-            for alias in group:
-                if alias not in self.state:
-                    self.state[alias] = 0.0
-
-        # 眨眼
-        for group in BLINKS.values():
-            for alias in group:
-                if alias not in self.state:
-                    self.state[alias] = 0.0
-
-        # 特殊效果
-        for group in SPECIAL_EFFECTS.values():
-            for alias in group:
-                if alias not in self.state:
-                    self.state[alias] = 0.0
-
-        # 设置中性表情为默认
-        for alias in EXPRESSIONS.get("neutral", []):
-            self.state[alias] = 1.0
-
-    def _reset_to_neutral(self):
-        """重置到中性状态"""
-        with self._lock:
-            for key in self.state:
-                self.state[key] = 0.0
-            for alias in EXPRESSIONS.get("neutral", []):
-                self.state[alias] = 1.0
-
-        # 重置动画状态
-        self.expression_state = ExpressionState(name="neutral", intensity=1.0, target_intensity=1.0)
-        self.viseme_state = VisemeState()
         self.blink_state = BlinkState()
-        self.blink_state.next_blink_time = time.time() + random.uniform(0.5, 2.0)
+        self.blink_state.next_blink_time = time.time() + random.uniform(1.0, 3.0)
+        self._forced_blink_value: Optional[float] = None
+
         self.breath_state = BreathState()
         self.idle_state = IdleState()
-        self.body_state = BodyState()
 
-        self._flush()
+        self._gesture = "neutral"
+        self._gesture_until = 0.0
+        self._arm_current: Dict[str, List[float]] = {
+            b: list(self.gestures["neutral"].get(b, (0, 0, 0))) for b in ARM_BONES}
+        self._arm_animations_enabled = True
+
+        self._custom_blendshapes: Dict[str, float] = {}
+        self._last_sent: Dict[str, float] = {}
+        self._last_full_send = 0.0
+
+        # 兼容旧代码访问的属性
+        self.state: Dict[str, float] = {}
+        self.viseme_queue: List[Tuple[str, float]] = []
+
+        self._start_stream()
+        print(f"[EnhancedVMC] 目标 {ip}:{port} @ {stream_hz}Hz，形态键命名={self.blendshape_style}，"
+              f"骨骼发送={'开' if self.send_bones else '关'}")
+
+    # ============= 主循环 =============
 
     def _start_stream(self):
-        """启动流式发送线程"""
         if self._stream_thread and self._stream_thread.is_alive():
             return
         self._stop_event.clear()
-        self._stream_thread = threading.Thread(
-            target=self._stream_loop,
-            daemon=True,
-            name="EnhancedVMCStream"
-        )
+        self._stream_thread = threading.Thread(target=self._stream_loop, daemon=True, name="EnhancedVMCStream")
         self._stream_thread.start()
 
     def _stream_loop(self):
-        """主循环：持续发送状态"""
         interval = 1.0 / max(1.0, self.stream_hz)
-        last_time = time.time()
-
+        last = time.perf_counter()
         while not self._stop_event.is_set():
-            current_time = time.time()
-            delta = current_time - last_time
-            last_time = current_time
-
+            now = time.perf_counter()
+            delta = min(0.1, now - last)
+            last = now
             try:
-                self._update(delta, current_time)
-                self._flush()
+                with self._lock:
+                    values = self._update(delta, time.time())
+                    bones = self._bone_frame(delta, time.time()) if self.send_bones else []
+                self._flush(values, bones)
             except Exception as e:
-                print(f"[EnhancedVMC] 更新错误：{e}")
+                logger.warning("[EnhancedVMC] 更新错误：%s", e)
+            self._stop_event.wait(max(0.0, interval - (time.perf_counter() - now)))
 
-            # 精确休眠
-            elapsed = time.time() - current_time
-            sleep_time = max(0, interval - elapsed)
-            if sleep_time > 0:
-                self._stop_event.wait(sleep_time)
+    @staticmethod
+    def _approach(cur: float, target: float, rate: float, delta: float) -> float:
+        """指数逼近：与帧率无关的平滑"""
+        return cur + (target - cur) * (1 - math.exp(-rate * delta))
 
-    def _update(self, delta: float, current_time: float):
-        """更新所有动画状态"""
-        with self._lock:
-            # 1. 更新表情过渡
-            self._update_expression(delta)
+    def _update(self, delta: float, now: float) -> Dict[str, float]:
+        # --- 表情：到时间后自动回到中性；所有表情交叉淡入淡出 ---
+        # 回落时机：max(设置后 hold 秒, 说话结束后 tail 秒)，说话期间不会回落
+        if self._expr_name != "neutral" and self.expression_hold > 0:
+            deadline = max(self._expr_set_time + self.expression_hold, self._last_talk_time + self.expression_tail)
+            if now > deadline:
+                self._set_expression_target("neutral", 1.0)
+                self._expr_speed = 3.0   # 回落比切换慢一些，更自然
+        for k in self._expr_value:
+            self._expr_value[k] = self._approach(self._expr_value[k], self._expr_target[k], self._expr_speed, delta)
 
-            # 2. 更新口型
-            self._update_viseme(delta, current_time)
+        # --- 口型：目标值由 set_visemes 推送；超过 0.25 秒没有新数据则自动闭嘴 ---
+        if now - self._vis_last_update > 0.25:
+            for k in self._vis_target:
+                self._vis_target[k] = 0.0
+        for k in self._vis_value:
+            tgt = self._vis_target[k]
+            rate = 35.0 if tgt > self._vis_value[k] else 18.0  # 快开慢合
+            self._vis_value[k] = self._approach(self._vis_value[k], tgt, rate, delta)
+        self._talking = any(v > 0.02 for v in self._vis_value.values())
+        if self._talking or now - self._vis_last_update < 0.3 and any(self._vis_target.values()):
+            self._last_talk_time = now
+        # 说话状态做平滑，避免表情强度随每个音节跳变
+        talking_now = now - self._last_talk_time < 0.35
+        self._talk_mix = self._approach(self._talk_mix, 1.0 if talking_now else 0.0, 4.0, delta)
 
-            # 3. 更新眨眼
-            if self.enable_blink:
-                self._update_blink(delta, current_time)
+        # --- 眨眼 ---
+        blink = 0.0
+        if self._forced_blink_value is not None:
+            blink = self._forced_blink_value
+        elif self.enable_blink:
+            blink = self._update_blink(delta, now)
+        # 笑眼（Joy）等表情本身会闭眼，叠加眨眼会让眼皮穿模，按表情强度削弱眨眼
+        eye_closing = max(self._expr_value.get("happy", 0.0), self._expr_value.get("relaxed", 0.0))
+        blink *= max(0.0, 1.0 - eye_closing)
 
-            # 4. 更新呼吸
-            if self.enable_breathing:
-                self._update_breath(delta, current_time)
+        out: Dict[str, float] = {}
+        expr_scale = 1.0 - (1.0 - self.talking_expression_scale) * self._talk_mix
+        for k, v in self._expr_value.items():
+            out[k] = v * expr_scale
+        for k, v in self._vis_value.items():
+            out[k] = v
+        out["blink"] = blink
+        out["blinkLeft"] = 0.0
+        out["blinkRight"] = 0.0
+        for k, v in self._custom_blendshapes.items():
+            out[k] = v
+        return out
 
-            # 5. 更新 idle 动画
-            if self.enable_idle:
-                self._update_idle(delta, current_time)
+    def _update_blink(self, delta: float, now: float) -> float:
+        st = self.blink_state
+        if not st.is_blinking:
+            if now >= st.next_blink_time:
+                st.is_blinking = True
+                st.blink_phase = 0.0
+            return 0.0
+        st.blink_phase += delta / 0.16  # 一次眨眼约 160ms
+        if st.blink_phase >= 1.0:
+            st.is_blinking = False
+            st.blink_phase = 0.0
+            # 偶尔连眨两次，更自然
+            gap = random.uniform(0.15, 0.3) if random.random() < 0.12 else random.uniform(*st.blink_interval)
+            st.next_blink_time = now + gap
+            return 0.0
+        p = st.blink_phase
+        return p / 0.35 if p < 0.35 else max(0.0, 1.0 - (p - 0.35) / 0.65)
 
-            # 6. 更新眼球微动
-            if self.enable_saccade:
-                self._update_saccade(delta, current_time)
+    # ============= 骨骼（可选） =============
 
-            # 7. 更新自定义形态键
-            self._update_custom_blendshapes(delta)
+    def _bone_frame(self, delta: float, now: float) -> List[Tuple[str, Tuple[float, float, float, float]]]:
+        bones: List[Tuple[str, Tuple[float, float, float, float]]] = []
+        # 呼吸：胸椎轻微前后俯仰（旧版是改 Chest 的位置，会把胸骨"拽"离脊椎）
+        br = self.breath_state
+        br.speed = 0.35 if not self._talking else 0.45
+        br.phase = (br.phase + delta * br.speed * 2 * math.pi) % (2 * math.pi)
+        breath = math.sin(br.phase)
+        sway_x = sway_y = sway_z = 0.0
+        if self.enable_idle:
+            st = self.idle_state
+            st.sway_phase += delta
+            sway_x = math.sin(st.sway_phase * 0.9) * 1.5 + (math.sin(now * 7) * 1.2 if self._talking else 0)
+            sway_y = math.sin(st.sway_phase * 0.37) * 4.0
+            sway_z = math.sin(st.sway_phase * 0.53) * 2.5
+        if self.enable_breathing:
+            bones.append(("Spine", euler_to_quat(breath * 0.8, 0, sway_z * 0.2)))
+            bones.append(("Chest", euler_to_quat(breath * 1.2, 0, 0)))
+        if self.enable_idle:
+            bones.append(("Neck", euler_to_quat(sway_x * 0.4, sway_y * 0.4, sway_z * 0.4)))
+            bones.append(("Head", euler_to_quat(sway_x * 0.6, sway_y * 0.6, sway_z * 0.6)))
 
-            # 8. 更新手臂动画 (新增)
-            if self._arm_animations_enabled:
-                self._update_arm(delta, current_time)
+        if self._arm_animations_enabled:
+            if self._gesture != "neutral" and self._gesture_until and now > self._gesture_until:
+                self._gesture = "neutral"
+            pose = self.gestures.get(self._gesture, self.gestures["neutral"])
+            neutral = self.gestures["neutral"]
+            for b in ARM_BONES:
+                tgt = pose.get(b, neutral.get(b, (0, 0, 0)))
+                cur = self._arm_current[b]
+                for i in range(3):
+                    cur[i] = self._approach(cur[i], tgt[i], 5.0, delta)
+                # 呼吸带动肩膀/手臂一点点
+                bones.append((b, euler_to_quat(cur[0], cur[1], cur[2] + (breath * 0.6 if "Upper" in b else 0))))
+        return bones
 
-    def _update_expression(self, delta: float):
-        """更新表情过渡"""
-        state = self.expression_state
-        if state.intensity != state.target_intensity:
-            # 平滑过渡
-            transition_speed = 5.0 * delta  # 过渡速度
-            if state.target_intensity > state.intensity:
-                state.intensity = min(state.intensity + transition_speed, state.target_intensity)
-            else:
-                state.intensity = max(state.intensity - transition_speed, state.target_intensity)
+    # ============= 发送 =============
 
-        # 检查表情持续时间，超过时间后自动淡出
-        current_time = time.time()
-        if state.start_time > 0 and current_time - state.start_time > 3.0:  # 3 秒后自动淡出
-            # 逐渐恢复到中性表情
-            if state.target_intensity > 0:
-                state.target_intensity = max(0, state.target_intensity - delta * 0.3)
-                state.intensity = max(0, state.intensity - delta * 0.3)
-                if state.target_intensity <= 0.05:
-                    state.name = "neutral"
-                    state.target_intensity = 1.0
-                    state.start_time = 0  # 重置计时器
+    def _output_names(self, logical: str) -> List[str]:
+        if logical in self.expression_names:
+            return self.expression_names[logical]
+        if self.blendshape_style == "all":
+            group = EXPRESSIONS.get(logical) or VISEMES.get(logical) or BLINKS.get(logical)
+            return list(group) if group else [logical]
+        table = VRM1_NAMES if self.blendshape_style == "vrm1" else VRM0_NAMES
+        return [table.get(logical, logical)]
 
-        # 应用表情 - 先清零所有表情，再应用当前表情
-        # 避免多个表情同时作用导致模型变形
-        for logical, aliases in EXPRESSIONS.items():
-            value = state.intensity if logical == state.name else 0.0
-            for alias in aliases:
-                if alias in self.state:
-                    self.state[alias] = value
-
-    def _update_viseme(self, delta: float, current_time: float):
-        """更新口型"""
-        # 检查口型队列
-        while self.viseme_queue and self.viseme_queue[0][1] + self.viseme_duration < current_time:
-            self.viseme_queue.pop(0)
-
-        # 应用当前口型
-        viseme_state = self.viseme_state
-        if viseme_state.name and self._talking:
-            # 只有在说话时才应用口型
-            if viseme_state.name in VISEMES:
-                for alias in VISEMES[viseme_state.name]:
-                    if alias in self.state:
-                        self.state[alias] = viseme_state.intensity
-        else:
-            # 不说话时，口型逐渐闭合
-            if viseme_state.intensity > 0:
-                viseme_state.intensity = max(0, viseme_state.intensity - delta * 2.0)
-                # 清除所有口型
-                for group in VISEMES.values():
-                    for alias in group:
-                        if alias in self.state:
-                            self.state[alias] = 0.0
-
-    def _update_blink(self, delta: float, current_time: float):
-        """更新眨眼"""
-        state = self.blink_state
-
-        if state.is_blinking:
-            # 眨眼进行中
-            state.blink_phase += delta * 8.0  # 眨眼速度
-            if state.blink_phase >= 1.0:
-                state.is_blinking = False
-                state.blink_phase = 0.0
-                state.blink_intensity = 0.0
-                # 设置下次眨眼时间
-                state.next_blink_time = current_time + random.uniform(*state.blink_interval)
-            else:
-                # 眨眼曲线：快速闭合，缓慢睁开
-                if state.blink_phase < 0.3:
-                    state.blink_intensity = state.blink_phase / 0.3  # 闭合
-                else:
-                    state.blink_intensity = 1.0 - (state.blink_phase - 0.3) / 0.7  # 睁开
-        else:
-            # 检查是否需要眨眼
-            if current_time >= state.next_blink_time:
-                state.is_blinking = True
-                state.blink_phase = 0.0
-
-        # 应用眨眼 - 只应用到眨眼相关的形态键，不影响其他表情
-        if state.blink_intensity > 0:
-            for logical, aliases in BLINKS.items():
-                value = state.blink_intensity if logical == "blink" else 0.0
-                for alias in aliases:
-                    if alias in self.state and alias not in EXPRESSIONS.get("neutral", []):
-                        self.state[alias] = value
-
-    def _update_breath(self, delta: float, current_time: float):
-        """更新呼吸动画"""
-        state = self.breath_state
-
-        # 呼吸相位
-        state.phase += delta * state.speed * math.pi * 2
-        if state.phase > math.pi * 2:
-            state.phase -= math.pi * 2
-
-        # 计算呼吸幅度 (正弦波)
-        breath_factor = math.sin(state.phase) * 0.5 + 0.5  # 0-1
-
-        # 胸部扩张
-        state.chest_expansion = breath_factor * state.depth * 0.3
-
-        # 肩膀微动
-        state.shoulder_movement = math.sin(state.phase * 2) * state.depth * 0.1
-
-        # 应用到骨骼
-        self._update_bone_from_breath()
-
-    def _update_idle(self, delta: float, current_time: float):
-        """更新 idle 动画"""
-        state = self.idle_state
-
-        # 身体摇摆
-        state.sway_phase += delta * 0.5
-        sway_sin = math.sin(state.sway_phase) * state.sway_amount
-        sway_cos = math.cos(state.sway_phase * 0.7) * state.sway_amount
-
-        # 头部微倾
-        state.head_tilt = lerp(state.head_tilt, sway_sin * 0.3, delta * 2)
-
-        # 身体倾斜
-        state.body_tilt = lerp(state.body_tilt, sway_cos * 0.2, delta * 2)
-
-        # 应用到骨骼
-        self._update_bone_from_idle()
-
-    def _update_saccade(self, delta: float, current_time: float):
-        """更新眼球微动"""
-        state = self.idle_state
-
-        # 定期改变眼球位置
-        if current_time - state.last_saccade_time > state.saccade_interval:
-            state.last_saccade_time = current_time
-            state.saccade_interval = random.uniform(0.8, 2.0)
-
-            # 随机微动目标
-            target_x = random.uniform(-0.15, 0.15)
-            target_y = random.uniform(-0.1, 0.1)
-
-            # 平滑过渡
-            state.eye_saccade_x = lerp(state.eye_saccade_x, target_x, 0.3)
-            state.eye_saccade_y = lerp(state.eye_saccade_y, target_y, 0.3)
-
-    def _update_custom_blendshapes(self, delta: float):
-        """更新自定义形态键"""
-        for key, value in self._custom_blendshapes.items():
-            if key in self.state:
-                self.state[key] = value
-
-    def _update_arm(self, delta: float, current_time: float):
-        """更新手臂动画"""
-        state = self.arm_state
-
-        # 检查手势持续时间，超过时间后自动恢复中性
-        if state.current_gesture != "neutral" and state.current_gesture in GESTURES:
-            # 如果手势持续超过 3 秒，自动淡出到中性
-            if not hasattr(state, 'gesture_start_time'):
-                state.gesture_start_time = current_time
-
-            if current_time - state.gesture_start_time > 3.0:
-                # 逐渐恢复到中性姿势
-                neutral_pose = GESTURES["neutral"]
-                lerp_factor = 2.0 * delta  # 恢复速度
-
-                # 左臂恢复到中性
-                if "left_shoulder" in neutral_pose:
-                    target = neutral_pose["left_shoulder"]
-                    state.left_shoulder_x = lerp(state.left_shoulder_x, target[0], lerp_factor)
-                    state.left_shoulder_y = lerp(state.left_shoulder_y, target[1], lerp_factor)
-                    state.left_shoulder_z = lerp(state.left_shoulder_z, target[2] if len(target) > 2 else 0, lerp_factor)
-                if "left_elbow" in neutral_pose:
-                    state.left_elbow = lerp(state.left_elbow, neutral_pose["left_elbow"][0], lerp_factor)
-
-                # 右臂恢复到中性
-                if "right_shoulder" in neutral_pose:
-                    target = neutral_pose["right_shoulder"]
-                    state.right_shoulder_x = lerp(state.right_shoulder_x, target[0], lerp_factor)
-                    state.right_shoulder_y = lerp(state.right_shoulder_y, target[1], lerp_factor)
-                    state.right_shoulder_z = lerp(state.right_shoulder_z, target[2] if len(target) > 2 else 0, lerp_factor)
-                if "right_elbow" in neutral_pose:
-                    state.right_elbow = lerp(state.right_elbow, neutral_pose["right_elbow"][0], lerp_factor)
-
-                # 检查是否已完全恢复
-                if (abs(state.left_shoulder_x) < 0.01 and abs(state.left_shoulder_y) < 0.01 and
-                    abs(state.left_elbow) < 0.01 and abs(state.right_shoulder_x) < 0.01 and
-                    abs(state.right_shoulder_y) < 0.01 and abs(state.right_elbow) < 0.01):
-                    state.current_gesture = "neutral"
-                    state.gesture_start_time = 0
-                    logger.debug("[EnhancedVMC] 手臂已恢复中性姿势")
-            else:
-                # 手势持续中，保持当前手势
-                self._apply_gesture(state, GESTURES[state.current_gesture], delta)
-        elif state.current_gesture in GESTURES:
-            # 新手势，记录开始时间
-            state.gesture_start_time = current_time
-            self._apply_gesture(state, GESTURES[state.current_gesture], delta)
-
-        # 应用手臂骨骼
-        self._update_arm_bones()
-
-    def _apply_gesture(self, state, gesture_data, delta):
-        """应用手势到手臂状态"""
-        lerp_factor = 3.0 * delta
-
-        # 左臂
-        if "left_shoulder" in gesture_data:
-            target = gesture_data["left_shoulder"]
-            state.left_shoulder_x = lerp(state.left_shoulder_x, target[0], lerp_factor)
-            state.left_shoulder_y = lerp(state.left_shoulder_y, target[1], lerp_factor)
-            state.left_shoulder_z = lerp(state.left_shoulder_z, target[2] if len(target) > 2 else 0, lerp_factor)
-
-        if "left_elbow" in gesture_data:
-            state.left_elbow = lerp(state.left_elbow, gesture_data["left_elbow"][0], lerp_factor)
-
-        # 右臂
-        if "right_shoulder" in gesture_data:
-            target = gesture_data["right_shoulder"]
-            state.right_shoulder_x = lerp(state.right_shoulder_x, target[0], lerp_factor)
-            state.right_shoulder_y = lerp(state.right_shoulder_y, target[1], lerp_factor)
-            state.right_shoulder_z = lerp(state.right_shoulder_z, target[2] if len(target) > 2 else 0, lerp_factor)
-
-        if "right_elbow" in gesture_data:
-            state.right_elbow = lerp(state.right_elbow, gesture_data["right_elbow"][0], lerp_factor)
-
-    def _update_arm_bones(self):
-        """发送手臂骨骼控制"""
-        state = self.arm_state
-
-        # 仅在非中性姿势时发送骨骼控制
-        # 避免持续发送导致性能问题和模型变形
-        if state.current_gesture != "neutral":
-            # 左臂骨骼
-            self.send_bone("LeftUpperArm",
-                          rot=(state.left_shoulder_x, state.left_shoulder_y, state.left_shoulder_z, 1.0))
-            self.send_bone("LeftLowerArm",
-                          rot=(0, state.left_elbow, 0, 1.0))
-
-            # 右臂骨骼
-            self.send_bone("RightUpperArm",
-                          rot=(state.right_shoulder_x, state.right_shoulder_y, state.right_shoulder_z, 1.0))
-            self.send_bone("RightLowerArm",
-                          rot=(0, state.right_elbow, 0, 1.0))
-            self.send_bone("RightHand",
-                          rot=(0, state.right_wrist, 0, 1.0))
-
-    def _update_bone_from_breath(self):
-        """根据呼吸更新骨骼"""
-        state = self.breath_state
-
-        # 胸部骨骼
-        self.send_bone("Chest", pos=(0, state.chest_expansion * 0.01, 0))
-
-        # 肩膀
-        self.send_bone("LeftShoulder", pos=(0, state.shoulder_movement * 0.005, 0))
-        self.send_bone("RightShoulder", pos=(0, state.shoulder_movement * 0.005, 0))
-
-    def _update_bone_from_idle(self):
-        """根据 idle 更新骨骼"""
-        state = self.idle_state
-
-        # 头部
-        self.send_bone("Head",
-                      pos=(state.head_tilt * 0.01, 0, 0),
-                      rot=(0, state.head_tilt * 0.1, state.body_tilt * 0.1, 1))
-
-        # 上半身
-        self.send_bone("UpperChest",
-                      rot=(0, state.body_tilt * 0.05, 0, 1))
-
-    def _flush(self):
-        """发送当前状态"""
-        with self._lock:
-            # 确保中性表情始终有值 (VRM 模型需要)
-            neutral_aliases = EXPRESSIONS.get("neutral", [])
-            has_neutral = any(abs(self.state.get(a, 0)) > 0 for a in neutral_aliases)
-            if not has_neutral:
-                for alias in neutral_aliases:
-                    if alias in self.state:
-                        self.state[alias] = 1.0
-
-            snapshot = dict(self.state)
-
-        # 构建所有 Val 消息 - 发送所有值，包括 0
+    def _flush(self, values: Dict[str, float], bones=None):
+        now = time.time()
+        full = now - self._last_full_send > 1.0
+        if full:
+            self._last_full_send = now
         messages = []
-        for name, value in snapshot.items():
-            # 跳过非常接近零的值以减少数据量
-            if abs(value) > 0.0001:
-                messages.append(_osc_message("/VMC/Ext/Blend/Val", name, max(0.0, min(1.0, float(value)))))
-
-        # 应用
-        if messages:
-            messages.append(_osc_message("/VMC/Ext/Blend/Apply"))
-            self._send(_osc_bundle(*messages))
+        for logical, v in values.items():
+            v = 0.0 if v < 0.002 else min(1.0, float(v))
+            for name in self._output_names(logical):
+                last = self._last_sent.get(name)
+                if full or last is None or abs(last - v) > 0.002:
+                    messages.append(_osc_message("/VMC/Ext/Blend/Val", name, v))
+                    self._last_sent[name] = v
+        for name, q in bones or []:
+            # VMC 的 Bone/Pos 必须带位置；Warudo/VSeeFace 对非 Hips 骨骼只使用旋转
+            messages.append(_osc_message("/VMC/Ext/Bone/Pos", name, 0.0, 0.0, 0.0, *q))
+        if not messages:
+            return
+        # 每个 bundle 控制在 ~40 条以内，避免超过 UDP 包大小被丢弃
+        chunk = 40
+        for i in range(0, len(messages), chunk):
+            part = messages[i:i + chunk]
+            if i + chunk >= len(messages):
+                part = part + [_osc_message("/VMC/Ext/Blend/Apply")]
+            self._send(_osc_bundle(*part))
 
     def _send(self, packet: bytes):
-        """发送数据包"""
         try:
             self.sock.sendto(packet, (self.ip, self.port))
         except Exception as e:
-            print(f"[EnhancedVMC] 发送失败：{e}")
-
-    def _set_group(self, group: Dict[str, List[str]], target: str, value: float):
-        """设置一组形态键"""
-        for logical, aliases in group.items():
-            v = value if logical == target else 0.0
-            for alias in aliases:
-                if alias in self.state:
-                    self.state[alias] = max(0.0, min(1.0, v))
+            logger.debug("[EnhancedVMC] 发送失败：%s", e)
 
     # ============= 公开接口 =============
 
-    def set_expression(self, emotion: str, intensity: float = 1.0, transition: float = 0.3):
-        """
-        设置表情
+    def _set_expression_target(self, emotion: str, intensity: float):
+        # 先把所有表情目标清零再设新目标：连续切换时旧表情一定会淡出，不会叠加
+        for k in self._expr_target:
+            self._expr_target[k] = 0.0
+        if emotion != "neutral":
+            cap = self.expression_weights.get(emotion, 1.0)
+            self._expr_target[emotion] = clamp(intensity, 0.0, 1.0) * cap
+        self._expr_name = emotion
 
-        Args:
-            emotion: 情绪名称 (EmotionType 或字符串)
-            intensity: 强度 (0-1)
-            transition: 过渡时间 (秒)
-        """
+    def set_expression(self, emotion: str, intensity: float = 1.0, transition: float = 0.25):
         if isinstance(emotion, EmotionType):
             emotion = emotion.value
-
-        # 检查是否是有效表情
+        emotion = str(emotion)
+        if self.blendshape_style != "all" and emotion in EXPRESSION_FALLBACK:
+            base, scale = EXPRESSION_FALLBACK[emotion]
+            emotion, intensity = base, intensity * scale
         if emotion not in EXPRESSIONS:
-            print(f"[EnhancedVMC] 未知表情：{emotion}，使用 neutral")
+            logger.info("[EnhancedVMC] 未知表情：%s，使用 neutral", emotion)
             emotion = "neutral"
-
         with self._lock:
-            state = self.expression_state
-            state.name = emotion
-            state.target_intensity = clamp(intensity, 0.0, 1.0)
-            state.transition_time = max(0.0, transition)
-            state.start_time = time.time()
+            self._set_expression_target(emotion, intensity)
+            self._expr_set_time = time.time()
+            if transition and transition > 0:
+                self._expr_speed = max(2.0, min(20.0, 1.8 / transition))
 
-        print(f"[EnhancedVMC] 设置表情：{emotion} @ {intensity}")
+    def set_visemes(self, weights: Dict[str, float]):
+        """设置五元音口型权重（0~1），由音频口型分析每帧调用"""
+        with self._lock:
+            for k in self._vis_target:
+                self._vis_target[k] = clamp(float(weights.get(k, 0.0)), 0.0, 1.0)
+            self._vis_last_update = time.time()
 
     def set_viseme(self, viseme: str, intensity: float = 1.0):
-        """
-        设置口型
-
-        Args:
-            viseme: 口型名称 (aa/ih/ou/ee/oh/nn/...)
-            intensity: 强度 (0-1)
-        """
-        if viseme not in VISEMES:
-            print(f"[EnhancedVMC] 未知口型：{viseme}")
+        if viseme == "rest":
+            self.set_visemes({})
             return
-
-        with self._lock:
-            state = self.viseme_state
-            state.name = viseme
-            state.intensity = clamp(intensity, 0.0, 1.0)
-
-    def set_mouth_open(self, value: float):
-        """
-        设置张嘴程度 (兼容旧 API 和 LipSync)
-
-        Args:
-            value: 张嘴程度 (0-1)
-        """
-        # 根据张嘴程度选择合适的口型
-        if value < 0.1:
-            self.set_viseme("rest", 0.0)
-        elif value < 0.3:
-            self.set_viseme("ih", value * 3)  # 微张
-        elif value < 0.6:
-            self.set_viseme("ee", value)  # 中等
-        elif value < 0.8:
-            self.set_viseme("oh", value)  # 较张
-        else:
-            self.set_viseme("aa", value)  # 最大张
+        if viseme not in VISEMES:
+            logger.info("[EnhancedVMC] 未知口型：%s", viseme)
+            return
+        self.set_visemes({viseme: intensity})
 
     def add_viseme(self, viseme: str, intensity: float = 1.0):
-        """
-        添加口型到队列 (用于口型同步)
+        self.set_viseme(viseme, intensity)
 
-        Args:
-            viseme: 口型名称
-            intensity: 强度
-        """
-        current_time = time.time()
-        with self._lock:
-            self.viseme_queue.append((viseme, current_time))
-            # 立即应用
-            self.set_viseme(viseme, intensity)
+    def set_mouth_open(self, value: float):
+        """只有张嘴程度时，统一用 aa（最通用、所有模型都有）"""
+        self.set_visemes({"aa": value})
 
     def force_blink(self):
-        """强制眨眼"""
         with self._lock:
-            state = self.blink_state
-            state.is_blinking = True
-            state.blink_phase = 0.0
+            if not self.blink_state.is_blinking:
+                self.blink_state.is_blinking = True
+                self.blink_state.blink_phase = 0.0
 
-    def set_blink(self, intensity: float):
-        """
-        设置眨眼强度 (用于动画引擎回调)
-
-        Args:
-            intensity: 眨眼强度 (0-1)
-        """
-        if not self.enable_blink:
-            return
-
+    def set_blink(self, intensity: Optional[float]):
+        """外部强制眨眼值；传 None 恢复自动眨眼"""
         with self._lock:
-            # 应用眨眼到所有眨眼相关的形态键
-            for logical, aliases in BLINKS.items():
-                value = intensity if logical == "blink" else 0.0
-                for alias in aliases:
-                    if alias in self.state:
-                        self.state[alias] = value
+            self._forced_blink_value = None if intensity is None else clamp(intensity, 0.0, 1.0)
 
     def set_talking(self, talking: bool):
-        """设置说话状态"""
-        self._talking = talking
-        if talking:
-            # 说话时呼吸加快
-            self.breath_state.speed = 0.8
-            self.breath_state.depth = 0.4
-        else:
-            # 恢复平静
-            self.breath_state.speed = 0.5
-            self.breath_state.depth = 0.3
+        if not talking:
+            self.set_visemes({})
 
     def set_emotion_intensity(self, intensity: float):
-        """设置情绪强度"""
-        self._emotion_intensity = clamp(intensity, 0.0, 1.0)
+        pass
 
     def set_custom_blendshape(self, name: str, value: float):
-        """设置自定义形态键"""
         with self._lock:
             self._custom_blendshapes[name] = clamp(value, 0.0, 1.0)
 
-    # ============= 手臂控制接口 =============
-
-    def set_gesture(self, gesture: str, intensity: float = 1.0):
-        """
-        设置手臂手势
-
-        Args:
-            gesture: 手势名称 (wave_left/wave_right/wave_both/pray/point_left/point_right/arms_crossed/heart_left/heart_both/etc.)
-            intensity: 强度 (0-1)
-        """
-        if gesture not in GESTURES:
-            print(f"[EnhancedVMC] 未知手势：{gesture}")
+    def set_gesture(self, gesture: str, intensity: float = 1.0, duration: float = 3.0):
+        if gesture not in self.gestures:
+            logger.info("[EnhancedVMC] 未知手势：%s", gesture)
             return
-
         with self._lock:
-            state = self.arm_state
-            state.current_gesture = gesture
-            # 强度会影响手臂抬起的高度
-            if intensity < 1.0:
-                # 可以根据强度调整手势幅度
-                pass
-
-        print(f"[EnhancedVMC] 设置手势：{gesture} @ {intensity}")
+            self._gesture = gesture
+            self._gesture_until = time.time() + duration if duration and gesture != "neutral" else 0.0
 
     def reset_gesture(self):
-        """重置手势到中性位置"""
         with self._lock:
-            state = self.arm_state
-            state.current_gesture = "neutral"
-            state.left_shoulder_x = 0.0
-            state.left_shoulder_y = 0.0
-            state.left_shoulder_z = 0.0
-            state.left_elbow = 0.0
-            state.right_shoulder_x = 0.0
-            state.right_shoulder_y = 0.0
-            state.right_shoulder_z = 0.0
-            state.right_elbow = 0.0
-            state.gesture_start_time = 0  # 重置计时器
-
-        logger.info("[EnhancedVMC] 手势已重置")
+            self._gesture = "neutral"
+            self._gesture_until = 0.0
 
     def set_arm_animation_enabled(self, enabled: bool):
-        """启用/禁用手臂动画"""
         self._arm_animations_enabled = enabled
-        if not enabled:
-            self.reset_gesture()
 
     def animate_gesture(self, gesture: str, duration: float = 2.0):
-        """
-        自动做手势（持续一段时间后自动恢复）
-
-        Args:
-            gesture: 手势名称
-            duration: 持续时间（秒）
-        """
-        import threading
-
-        def do_gesture():
-            self.set_gesture(gesture)
-            time.sleep(duration)
-            self.reset_gesture()
-
-        thread = threading.Thread(target=do_gesture, daemon=True)
-        thread.start()
+        self.set_gesture(gesture, duration=duration)
 
     def send_bone(self, bone_name: str,
                   pos: Optional[Tuple[float, float, float]] = None,
                   rot: Optional[Tuple[float, float, float, float]] = None):
-        """
-        发送骨骼控制
-
-        Args:
-            bone_name: 骨骼名称 (如 "Head", "Chest", "LeftEye" 等)
-            pos: 位置 (x, y, z) 单位：米
-            rot: 旋转四元数 (qx, qy, qz, qw)
-        """
-        args = [bone_name]
-        if pos is not None:
-            args.extend(pos)
-        else:
-            args.extend([0.0, 0.0, 0.0])
-        if rot is not None:
-            args.extend(rot)
-        else:
-            args.extend([0.0, 0.0, 0.0, 1.0])
-
-        msg = _osc_message("/VMC/Ext/Bone/Pos", *args)
-        self._send(msg)
+        """直接发送一根骨骼（rot 为四元数 x,y,z,w，会自动归一化）"""
+        p = tuple(pos) if pos is not None else (0.0, 0.0, 0.0)
+        q = tuple(rot) if rot is not None else (0.0, 0.0, 0.0, 1.0)
+        n = math.sqrt(sum(c * c for c in q)) or 1.0
+        q = tuple(c / n for c in q)
+        self._send(_osc_message("/VMC/Ext/Bone/Pos", bone_name, *p, *q))
 
     def reset_all(self):
-        """重置所有状态到中性"""
-        self._reset_to_neutral()
+        with self._lock:
+            self._set_expression_target("neutral", 1.0)
+            self._vis_target = {k: 0.0 for k in VISEMES}
+            self._custom_blendshapes.clear()
+            self._gesture = "neutral"
 
     def close(self):
-        """关闭客户端"""
         self._stop_event.set()
         if self._stream_thread:
             self._stream_thread.join(timeout=2.0)
+        # 关闭前把嘴和表情归零，避免接收端停在最后一帧
+        try:
+            zeros = {k: 0.0 for k in list(EXPRESSIONS) + list(VISEMES) + ["blink"]}
+            self._last_full_send = 0
+            self._flush(zeros)
+        except Exception:
+            pass
         self.sock.close()
-        print("[EnhancedVMC] 已关闭")
 
 
 # ============= 与现有代码兼容的包装器 =============
 
 class VMCClient:
-    """
-    兼容旧 API 的包装器
-    内部使用 EnhancedVMCClient
-    """
+    """兼容旧 API 的包装器，内部使用 EnhancedVMCClient"""
 
-    def __init__(self, ip="127.0.0.1", port=39539):
-        self._enhanced = EnhancedVMCClient(ip=ip, port=port)
+    def __init__(self, ip="127.0.0.1", port=39539, **kwargs):
+        self._enhanced = EnhancedVMCClient(ip=ip, port=port, **kwargs)
+
+    @classmethod
+    def from_config(cls, vmc_config: dict) -> "VMCClient":
+        c = vmc_config or {}
+        return cls(
+            ip=c.get("ip", "127.0.0.1"),
+            port=c.get("port", 39539),
+            stream_hz=c.get("stream_hz", 60.0),
+            blendshape_style=c.get("blendshape_style", "vrm0"),
+            send_bones=c.get("send_bones", False),
+            enable_blink=c.get("auto_blink", True),
+            enable_idle=c.get("idle_motion", True),
+            enable_breathing=c.get("breathing", True),
+            expression_hold=c.get("expression_hold", 4.0),
+            gesture_overrides=c.get("gesture_overrides"),
+            expression_names=c.get("expression_names"),
+            expression_weights=c.get("expression_weights"),
+            talking_expression_scale=c.get("talking_expression_scale", 0.7),
+            expression_tail=c.get("expression_tail", 1.5),
+        )
+
+    @property
+    def enhanced(self) -> EnhancedVMCClient:
+        return self._enhanced
 
     def set_expression(self, expression: str, value: float = 1.0):
-        """设置表情 (兼容旧 API)"""
         self._enhanced.set_expression(expression, value)
 
     def set_mouth_open(self, value: float):
-        """设置张嘴 (兼容旧 API)"""
-        self._enhanced.set_viseme("aa", value)
+        # 旧版这里调用 set_viseme，但 _talking 永远为 False，口型从未真正发出去
+        self._enhanced.set_mouth_open(value)
+
+    def set_visemes(self, weights: dict):
+        self._enhanced.set_visemes(weights)
 
     def set_blink(self, value: float):
-        """设置眨眼 (兼容旧 API)"""
         if value > 0.5:
             self._enhanced.force_blink()
 
+    def set_gesture(self, gesture: str, duration: float = 3.0):
+        self._enhanced.set_gesture(gesture, duration=duration)
+
     def send_bone(self, bone_name: str, pos=None, rot=None):
-        """发送骨骼控制 (兼容旧 API)"""
         self._enhanced.send_bone(bone_name, pos, rot)
 
     def reset_all(self):
-        """重置 (兼容旧 API)"""
         self._enhanced.reset_all()
 
     def close(self):
-        """关闭 (兼容旧 API)"""
         self._enhanced.close()
 
 
-# ============= 使用示例 =============
-
 if __name__ == "__main__":
-    import time
-
-    # 创建客户端
-    client = EnhancedVMCClient(
-        ip="127.0.0.1",
-        port=39539,
-        enable_idle=True,
-        enable_breathing=True,
-        enable_blink=True,
-        enable_saccade=True
-    )
-
-    print("测试表情序列...")
-
-    # 测试表情
-    expressions = ["happy", "excited", "surprised", "love", "neutral"]
-    for emo in expressions:
-        client.set_expression(emo, 1.0, transition=0.5)
-        time.sleep(2)
-
-    print("测试口型...")
-
-    # 测试口型
-    visemes = ["aa", "ih", "ou", "ee", "oh"]
-    for v in visemes:
-        client.add_viseme(v, 0.8)
-        time.sleep(0.2)
-
-    print("测试自定义形态键...")
-
-    # 测试自定义
-    client.set_custom_blendshape("sparkle", 1.0)
-    time.sleep(2)
-    client.set_custom_blendshape("sparkle", 0.0)
-
-    print("测试完成，关闭客户端...")
+    client = EnhancedVMCClient()
+    for emo in ["happy", "surprised", "sad", "neutral"]:
+        client.set_expression(emo)
+        time.sleep(1.5)
+    for v in ["aa", "ih", "ou", "ee", "oh"]:
+        client.set_viseme(v, 0.8)
+        time.sleep(0.3)
     client.close()

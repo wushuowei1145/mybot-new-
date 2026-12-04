@@ -29,7 +29,7 @@ ENV_PATH = Path(__file__).resolve().parent.parent / "config" / ".env"
 # 不需要登录即可访问的路径（只读展示类）
 PUBLIC_EXACT = {"/login", "/logout", "/vrm", "/vrm-viewer", "/favicon.ico"}
 PUBLIC_PREFIX = ("/static/",)
-PUBLIC_GET_EXACT = {"/api/avatar/state"}
+PUBLIC_GET_EXACT = {"/api/avatar/state", "/api/avatar/animations"}
 PUBLIC_WS = {"/ws/vmc"}
 # 本机非浏览器程序（Node 桥接、内置 MC 适配器）可免令牌连接的 WS
 LOCAL_TRUSTED_WS = {"/ws/minecraft"}

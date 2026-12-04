@@ -1,133 +1,417 @@
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
 <head>
-    <meta charset="utf-8">
-    <title>VRM VMC Viewer</title>
-    <style>
-        body { margin: 0; overflow: hidden; background: #333; }
-        canvas { display: block; }
-        #info { position: absolute; top: 10px; left: 10px; color: white; font-family: Arial; background: rgba(0,0,0,0.6); padding: 6px 12px; border-radius: 4px; }
-    </style>
+<meta charset="utf-8">
+<title>MyBot VRM</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: transparent; }
+  canvas { display: block; }
+  #panel { position: absolute; top: 10px; left: 10px; color: #fff; font: 12px/1.5 system-ui, sans-serif;
+           background: rgba(0,0,0,.55); padding: 8px 12px; border-radius: 8px; max-width: 360px; }
+  #panel button { margin: 2px; padding: 2px 8px; font-size: 12px; cursor: pointer; }
+  #panel .row { margin-top: 4px; }
+  .hidden { display: none !important; }
+</style>
 </head>
 <body>
-    <div id="info">加载中...</div>
-    <script type="importmap">
-    {
-        "imports": {
-            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
-            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
-            "@pixiv/three-vrm": "https://unpkg.com/@pixiv/three-vrm@2.0.0/lib/three-vrm.module.js"
-        }
+<div id="panel" class="hidden">
+  <div id="status">加载中...</div>
+  <div id="ws">WebSocket: 连接中</div>
+  <div class="row" id="anims"></div>
+  <div class="row" id="exprs"></div>
+  <div class="row"><button id="lipTest">口型测试</button></div>
+</div>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/",
+    "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3/lib/three-vrm.module.min.js",
+    "@pixiv/three-vrm-animation": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm-animation@3/lib/three-vrm-animation.module.min.js"
+  }
+}
+</script>
+<script type="module">
+/*
+ * MyBot VRM 页面（/vrm 给 OBS 用，/vrm-viewer 带调试面板）
+ *
+ * 与旧版相比的关键修正：
+ *  - 旧 /vrm 页用的是 three-vrm 0.x 的 API（blendShapeProxy / getBoneNode），在 three-vrm 2.x 上全部不存在，
+ *    表情、眨眼、口型一个都不生效；也从不调用 vrm.update()，弹簧骨骼和表情不会刷新。
+ *  - 旧 /vrm-viewer 用了未导入的 THREE.GLTFLoader，页面直接报错。
+ *  - static/vrm 里的 .vrma 动作从没被加载过。现在用 @pixiv/three-vrm-animation 的
+ *    createVRMAnimationClip 做骨骼重定向（按模型自身的骨骼比例和 Hips 高度换算），用 AnimationMixer 交叉淡入淡出。
+ *  - VMC 动捕数据：Unity 左手坐标 → three.js 右手坐标（x 取反、四元数 y/z 取反），写到"归一化骨骼"上，
+ *    而不是直接改原始骨骼的位置/旋转（那样会把模型扭坏）。
+ *  - 口型：接收服务端按音频分析出的 aa/ih/ou/ee/oh 权重，逐帧平滑后写入 expressionManager。
+ */
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
+
+// ---------- 配置（服务端注入；也可用 URL 参数覆盖） ----------
+const injected = /*__MYBOT_VRM_CONFIG__*/null;
+const qs = new URLSearchParams(location.search);
+const CFG = Object.assign({
+  modelUrl: '/static/vrm/Chocolat.vrm', scale: 1, xOffset: 0, yOffset: 0,
+  transparent: false, showUi: true, crossfade: 0.4, idle: 'idle',
+}, injected || {});
+for (const k of ['scale', 'xOffset', 'yOffset', 'crossfade']) if (qs.has(k)) CFG[k] = parseFloat(qs.get(k));
+if (qs.has('model')) CFG.modelUrl = qs.get('model');
+if (qs.has('ui')) CFG.showUi = qs.get('ui') !== '0';
+
+const $ = (id) => document.getElementById(id);
+if (CFG.showUi) $('panel').classList.remove('hidden');
+const setStatus = (t) => { $('status').textContent = t; };
+
+// ---------- 场景 ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.setClearColor(0x333333, CFG.transparent ? 0 : 1);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(30, innerWidth / innerHeight, 0.1, 20);
+camera.position.set(0, 1.3, 3.0);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 1.0, 0);
+controls.enableDamping = true;
+controls.update();
+
+const dirLight = new THREE.DirectionalLight(0xffffff, Math.PI * 0.9);
+dirLight.position.set(1, 1.5, 2);
+scene.add(dirLight, new THREE.AmbientLight(0xffffff, 0.6));
+
+const lookTarget = new THREE.Object3D();
+scene.add(lookTarget);
+const mouse = new THREE.Vector2();
+addEventListener('mousemove', (e) => {
+  mouse.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1);
+});
+
+// ---------- 状态 ----------
+let vrm = null;
+let mixer = null;
+const clock = new THREE.Clock();
+const animTable = {};          // id -> {url, loop}
+const clipCache = new Map();   // url -> Promise<AnimationClip>
+let currentAction = null, currentAnimId = null, idleAction = null;
+let mocapUntil = 0;            // 收到外部动捕骨骼数据后，暂停动作播放
+const VISEMES = ['aa', 'ih', 'ou', 'ee', 'oh'];
+const visTarget = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+const visValue = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+let visLastUpdate = 0;
+const EXPRS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
+const exprTarget = { happy: 0, angry: 0, sad: 0, relaxed: 0, surprised: 0 };
+const exprValue = { happy: 0, angry: 0, sad: 0, relaxed: 0, surprised: 0 };
+let exprSetAt = 0;
+let exprHold = 4.0, exprTail = 1.5;   // 由服务端随 expression 消息下发
+let lastTalkAt = -10, talkMix = 0;
+const TALK_EXPR_SCALE = CFG.talkingExpressionScale ?? 0.7;
+// 逻辑表情名 → 模型里实际的表情名（加载模型后解析）。VRM0 模型的"惊讶"通常是自定义的 "Surprised"，
+// 旧版直接 setValue('surprised') 在这类模型上没有任何效果
+const exprResolved = {};
+const EXPR_CANDIDATES = {
+  happy: ['happy', 'joy', 'smile'], angry: ['angry', 'mad'], sad: ['sad', 'sorrow'],
+  relaxed: ['relaxed', 'fun'], surprised: ['surprised', 'surprise', 'shock', 'odoroki', 'びっくり', '惊讶'],
+  aa: ['aa', 'a'], ih: ['ih', 'i'], ou: ['ou', 'u'], ee: ['ee', 'e'], oh: ['oh', 'o'],
+  blink: ['blink'], blinkLeft: ['blinkleft', 'blink_l'], blinkRight: ['blinkright', 'blink_r'],
+};
+const EXPR_FALLBACK = { joy: ['happy', 1], fun: ['relaxed', 1], sorrow: ['sad', 1], excited: ['happy', 1],
+  confused: ['surprised', .5], disgusted: ['angry', .6], fearful: ['surprised', .8], embarrassed: ['happy', .6],
+  proud: ['happy', .7], sleepy: ['relaxed', .8], playful: ['happy', .8], love: ['happy', 1], determined: ['angry', .4] };
+// VMC（VRM0 预设名）→ three-vrm（VRM1 表情名）
+const VMC_BLEND_MAP = { a: 'aa', i: 'ih', u: 'ou', e: 'ee', o: 'oh', joy: 'happy', angry: 'angry', sorrow: 'sad',
+  fun: 'relaxed', surprised: 'surprised', neutral: 'neutral', blink: 'blink', blink_l: 'blinkLeft',
+  blink_r: 'blinkRight', lookup: 'lookUp', lookdown: 'lookDown', lookleft: 'lookLeft', lookright: 'lookRight' };
+const mocapExpr = {};          // 外部动捕给出的表情值（优先级最高）
+let blinkT = 0, nextBlink = 2 + Math.random() * 3, blinkPhase = -1;
+
+// ---------- 加载 ----------
+const loader = new GLTFLoader();
+loader.register((p) => new VRMLoaderPlugin(p));
+loader.register((p) => new VRMAnimationLoaderPlugin(p));
+
+async function loadModel() {
+  setStatus('模型加载中...');
+  const gltf = await loader.loadAsync(CFG.modelUrl, (ev) => {
+    if (ev.total) setStatus(`模型加载中 ${Math.round(ev.loaded / ev.total * 100)}%`);
+  });
+  const v = gltf.userData.vrm;
+  if (!v) throw new Error('文件不是 VRM 模型');
+  VRMUtils.removeUnnecessaryVertices(gltf.scene);
+  if (VRMUtils.combineSkeletons) VRMUtils.combineSkeletons(gltf.scene);
+  else if (VRMUtils.removeUnnecessaryJoints) VRMUtils.removeUnnecessaryJoints(gltf.scene);
+  // VRM0 模型朝向 -Z，统一转成 VRM1 的朝向（旧版手动 rotation.y = PI，对 VRM1 模型会背对镜头）
+  VRMUtils.rotateVRM0(v);
+  v.scene.traverse((o) => { o.frustumCulled = false; });
+  v.scene.scale.setScalar(CFG.scale);
+  v.scene.position.set(CFG.xOffset, CFG.yOffset, 0);
+  scene.add(v.scene);
+  if (v.lookAt) v.lookAt.target = lookTarget;
+  vrm = v;
+  mixer = new THREE.AnimationMixer(v.scene);
+  mixer.addEventListener('finished', (e) => {
+    if (e.action === currentAction && currentAnimId !== CFG.idle) playAnimation(CFG.idle);
+  });
+  const names = v.expressionManager ? v.expressionManager.expressions.map((e) => e.expressionName) : [];
+  const lower = new Map(names.map((n) => [n.toLowerCase(), n]));
+  const overrides = CFG.expressionNames || {};
+  for (const [logical, cands] of Object.entries(EXPR_CANDIDATES)) {
+    const want = overrides[logical] ? [String(overrides[logical]).toLowerCase()] : cands;
+    exprResolved[logical] = want.map((c) => lower.get(c)).find(Boolean) || null;
+  }
+  const lacking = EXPRS.filter((k) => !exprResolved[k]);
+  if (lacking.length) console.warn('模型没有这些表情，将被忽略：', lacking, '可在 vrm.expression_names 中指定模型里的名字');
+  // VRM1 模型的表情可设置 overrideMouth/overrideBlink = block：表情生效时口型被完全屏蔽，
+  // 于是"开心着说话"时嘴不动。这里把 block 放宽成 blend（按表情强度削弱口型），并配合说话时压低表情强度
+  if (v.expressionManager && CFG.relaxOverrides !== false) {
+    for (const e of v.expressionManager.expressions) {
+      if (EXPRS.some((k) => exprResolved[k] === e.expressionName) && e.overrideMouth === 'block') {
+        e.overrideMouth = 'blend';
+        console.info('表情', e.expressionName, '的 overrideMouth 由 block 改为 blend');
+      }
     }
-    </script>
-    <script type="module">
-        import * as THREE from 'three';
-        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-        import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
+  }
+  setStatus(`模型已加载（VRM${v.meta?.metaVersion === '0' ? '0' : '1'}），表情：${names.join(', ') || '无'}`);
+  const missing = VISEMES.filter((n) => !exprResolved[n]);
+  if (missing.length) console.warn('模型缺少口型表情：', missing, '——口型会不完整，请在 VRM 编辑器里补齐 A/I/U/E/O');
+}
 
-        const scene = new THREE.Scene();
-        scene.background = new THREE.Color(0x333333);
+async function loadAnimTable() {
+  try {
+    const r = await fetch('/api/avatar/animations');
+    if (r.ok) Object.assign(animTable, await r.json());
+  } catch (e) { console.warn('读取动作列表失败', e); }
+  if (CFG.showUi) {
+    $('anims').innerHTML = '动作：';
+    for (const id of Object.keys(animTable)) {
+      const b = document.createElement('button');
+      b.textContent = id; b.onclick = () => playAnimation(id);
+      $('anims').appendChild(b);
+    }
+    $('exprs').innerHTML = '表情：';
+    for (const id of ['neutral', ...EXPRS]) {
+      const b = document.createElement('button');
+      b.textContent = id; b.onclick = () => setExpression(id, 1);
+      $('exprs').appendChild(b);
+    }
+  }
+}
 
-        const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 20);
-        camera.position.set(0, 1.2, 2.5);
+function getClip(url) {
+  if (!clipCache.has(url)) {
+    clipCache.set(url, loader.loadAsync(url).then((g) => {
+      const anim = g.userData.vrmAnimations && g.userData.vrmAnimations[0];
+      if (!anim) throw new Error('不是有效的 .vrma 文件: ' + url);
+      // 重定向：按当前模型的骨骼比例和 Hips 高度换算动作
+      return createVRMAnimationClip(anim, vrm);
+    }));
+  }
+  return clipCache.get(url);
+}
 
-        const renderer = new THREE.WebGLRenderer({ antialias: true });
-        renderer.setSize(window.innerWidth, window.innerHeight);
-        renderer.setPixelRatio(window.devicePixelRatio);
-        document.body.appendChild(renderer.domElement);
+// ---------- 动作 ----------
+async function playAnimation(id) {
+  if (!vrm || !mixer) return;
+  const entry = animTable[id];
+  if (!entry) { console.warn('未知动作：', id, '（在 agents.yaml 的 vrm.animations 里配置）'); return; }
+  let clip;
+  try { clip = await getClip(entry.url); }
+  catch (e) { console.error(e); setStatus('动作加载失败：' + id); return; }
+  const action = mixer.clipAction(clip);
+  action.reset();
+  action.setLoop(entry.loop ? THREE.LoopRepeat : THREE.LoopOnce, Infinity);
+  action.clampWhenFinished = !entry.loop;
+  action.enabled = true;
+  action.setEffectiveWeight(1);
+  if (currentAction && currentAction !== action) {
+    action.crossFadeFrom(currentAction, CFG.crossfade, false);
+  } else {
+    action.fadeIn(CFG.crossfade);
+  }
+  action.play();
+  currentAction = action; currentAnimId = id;
+  if (id === CFG.idle) idleAction = action;
+  if (CFG.showUi) setStatus('动作：' + id);
+}
 
-        const controls = new OrbitControls(camera, renderer.domElement);
-        controls.target.set(0, 1.0, 0);
-        controls.update();
+// 没有 idle 动作文件时的程序化待机：手臂放下、呼吸、轻微摇摆
+// （VRM 的归一化骨骼在 T-Pose 时旋转为 0；模型面朝 +Z，左臂沿 +X，绕 Z 轴负方向转是放下）
+function proceduralIdle(t) {
+  const h = vrm.humanoid;
+  const set = (name, x, y, z) => { const n = h.getNormalizedBoneNode(name); if (n) n.rotation.set(x, y, z); };
+  const breath = Math.sin(t * 2.2);
+  set('leftUpperArm', 0, 0, -1.2 + breath * 0.01);
+  set('rightUpperArm', 0, 0, 1.2 - breath * 0.01);
+  set('leftLowerArm', 0, -0.2, 0);
+  set('rightLowerArm', 0, 0.2, 0);
+  set('spine', breath * 0.01, 0, Math.sin(t * 0.5) * 0.015);
+  set('chest', breath * 0.015, 0, 0);
+  set('neck', Math.sin(t * 0.9) * 0.02, Math.sin(t * 0.37) * 0.04, Math.sin(t * 0.53) * 0.02);
+}
 
-        const light = new THREE.DirectionalLight(0xffffff, 1.0);
-        light.position.set(1, 2, 1);
-        scene.add(light);
-        scene.add(new THREE.AmbientLight(0x404060));
+// ---------- 表情 ----------
+function setExpression(name, weight = 1, hold, tail) {
+  name = String(name || 'neutral').toLowerCase();
+  if (EXPR_FALLBACK[name]) { weight *= EXPR_FALLBACK[name][1]; name = EXPR_FALLBACK[name][0]; }
+  if (name !== 'neutral' && !EXPRS.includes(name)) return;          // 不认识的名字：保持当前表情
+  if (name !== 'neutral' && !exprResolved[name]) return;            // 模型没有这个表情：别把当前表情清掉
+  // 先全部清零再设新目标：连续切换时旧表情一定淡出，不会叠加
+  for (const k of EXPRS) exprTarget[k] = 0;
+  if (name !== 'neutral') exprTarget[name] = Math.max(0, Math.min(1, +weight || 0));
+  if (Number.isFinite(+hold)) exprHold = +hold;
+  if (Number.isFinite(+tail)) exprTail = +tail;
+  exprSetAt = performance.now() / 1000;
+}
+const setExpr = (em, logical, value) => { const n = exprResolved[logical]; if (n) em.setValue(n, value); };
 
-        let vrm = null;
-        const loader = new THREE.GLTFLoader();
-        loader.register((parser) => new VRMLoaderPlugin(parser));
+const approach = (cur, tgt, rate, dt) => cur + (tgt - cur) * (1 - Math.exp(-rate * dt));
 
-        // 使用你 config/agents.yaml 里配置的 vrm.model_path
-        const vrmPath = '/static/vrm/Chocolat.vrm';
-        loader.load(
-            vrmPath,
-            (gltf) => {
-                VRMUtils.removeUnnecessaryVertices(gltf.scene);
-                VRMUtils.removeUnnecessaryJoints(gltf.scene);
-                vrm = gltf.userData.vrm;
-                scene.add(vrm.scene);
-                document.getElementById('info').textContent = '✅ 模型已加载，等待 VMC 数据...';
-            },
-            (progress) => {
-                const pct = Math.round((progress.loaded / progress.total) * 100);
-                document.getElementById('info').textContent = `⏳ 加载中 ${pct}%`;
-            },
-            (error) => {
-                console.error(error);
-                document.getElementById('info').textContent = '❌ 模型加载失败';
-            }
-        );
+function updateFace(dt) {
+  const em = vrm.expressionManager;
+  if (!em) return;
+  const now = performance.now() / 1000;
+  // 口型：快开慢合；0.3 秒没收到数据自动闭嘴
+  if (now - visLastUpdate > 0.3) for (const k of VISEMES) visTarget[k] = 0;
+  let talking = false;
+  for (const k of VISEMES) {
+    const tgt = visTarget[k];
+    visValue[k] = approach(visValue[k], tgt, tgt > visValue[k] ? 35 : 18, dt);
+    if (visValue[k] > 0.02) talking = true;
+    setExpr(em, k, mocapExpr[k] ?? visValue[k]);
+  }
+  if (talking) lastTalkAt = now;
+  talkMix = approach(talkMix, now - lastTalkAt < 0.35 ? 1 : 0, 4, dt);
+  // 回落：max(设置后 hold 秒, 说话结束后 tail 秒)；说话期间不回落（旧版固定 4 秒，长句说到一半表情就没了）
+  if (exprHold > 0 && now > Math.max(exprSetAt + exprHold, lastTalkAt + exprTail)) {
+    for (const k of EXPRS) exprTarget[k] = 0;
+  }
+  const scale = 1 - (1 - TALK_EXPR_SCALE) * talkMix;   // 说话时表情压低，避免和口型叠加把嘴拉坏
+  for (const k of EXPRS) {
+    const rate = exprTarget[k] > exprValue[k] ? 7 : 4;  // 切入快、淡出慢
+    exprValue[k] = approach(exprValue[k], exprTarget[k], rate, dt);
+    setExpr(em, k, mocapExpr[k] ?? exprValue[k] * scale);
+  }
+  // 眨眼：快闭慢睁；笑眼时削弱，避免眼皮穿模
+  let blink = 0;
+  blinkT += dt;
+  if (blinkPhase < 0 && blinkT > nextBlink) { blinkPhase = 0; blinkT = 0; }
+  if (blinkPhase >= 0) {
+    blinkPhase += dt / 0.16;
+    blink = blinkPhase < 0.35 ? blinkPhase / 0.35 : Math.max(0, 1 - (blinkPhase - 0.35) / 0.65);
+    if (blinkPhase >= 1) { blinkPhase = -1; nextBlink = Math.random() < 0.12 ? 0.2 : 2 + Math.random() * 3.5; }
+  }
+  blink *= 1 - Math.max(exprValue.happy, exprValue.relaxed);
+  setExpr(em, 'blink', mocapExpr.blink ?? blink);
+  for (const k of ['blinkLeft', 'blinkRight']) if (mocapExpr[k] !== undefined) setExpr(em, k, mocapExpr[k]);
+}
 
-        const ws = new WebSocket(`ws://${window.location.host}/ws/vmc`);
+// ---------- VMC / 服务端消息 ----------
+const _q = new THREE.Quaternion();
+function onMessage(data) {
+  if (!vrm) return;
+  switch (data.type) {
+    case 'lipsync': {
+      const w = data.weights || {};
+      for (const k of VISEMES) visTarget[k] = Math.max(0, Math.min(1, +w[k] || 0));
+      visLastUpdate = performance.now() / 1000;
+      break;
+    }
+    case 'expression': setExpression(data.name, data.weight ?? 1, data.hold, data.tail); break;
+    case 'animation': playAnimation(data.name); break;
+    case 'bone': {
+      // VMC 骨骼名是 Unity HumanBodyBones（首字母大写），three-vrm 用小驼峰
+      const name = String(data.name || '');
+      const vrmName = name.charAt(0).toLowerCase() + name.slice(1);
+      const node = vrm.humanoid.getNormalizedBoneNode(vrmName);
+      if (!node || !data.rotation) break;
+      const [x, y, z, w] = data.rotation;
+      // Unity（左手系）→ three.js（右手系）：x 轴镜像
+      _q.set(x, -y, -z, w).normalize();
+      node.quaternion.copy(_q);
+      if (vrmName === 'hips' && data.position) {
+        const [px, py, pz] = data.position;
+        node.position.set(-px, py, pz);
+      }
+      mocapUntil = performance.now() / 1000 + 0.5;
+      break;
+    }
+    case 'blendshape': {
+      const key = String(data.name || '');
+      const mapped = VMC_BLEND_MAP[key.toLowerCase()] || key;
+      mocapExpr[mapped] = Math.max(0, Math.min(1, +data.weight || 0));
+      clearTimeout(onMessage._t);
+      onMessage._t = setTimeout(() => { for (const k in mocapExpr) delete mocapExpr[k]; }, 1000);
+      break;
+    }
+  }
+}
 
-        ws.onopen = () => {
-            console.log('WebSocket connected');
-            document.getElementById('info').textContent = '🔗 已连接，等待 VMC 数据...';
-        };
+function connectWs() {
+  const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
+  const ws = new WebSocket(proto + location.host + '/ws/vmc');
+  ws.onopen = () => { $('ws').textContent = 'WebSocket: 已连接'; };
+  ws.onclose = () => { $('ws').textContent = 'WebSocket: 断开，2 秒后重连'; setTimeout(connectWs, 2000); };
+  ws.onmessage = (ev) => { try { onMessage(JSON.parse(ev.data)); } catch (e) { console.warn(e); } };
+}
 
-        ws.onmessage = (event) => {
-            if (!vrm) return;
-            try {
-                const data = JSON.parse(event.data);
-                if (data.type === 'bone') {
-                    const bone = vrm.humanoid.getBoneNode(data.name);
-                    if (bone) {
-                        if (data.position && data.name === 'Hips') {
-                            bone.position.set(data.position[0], data.position[1], data.position[2]);
-                        }
-                        if (data.rotation) {
-                            bone.quaternion.set(data.rotation[0], data.rotation[1], data.rotation[2], data.rotation[3]);
-                        }
-                    }
-                } else if (data.type === 'blendshape') {
-                    const expr = vrm.expressionManager?.getExpression(data.name);
-                    if (expr) {
-                        expr.value = data.weight;
-                    }
-                }
-            } catch (e) {
-                console.warn('解析数据错误', e);
-            }
-        };
+$('lipTest').onclick = () => {
+  // 不依赖服务端的口型自检：依次做五个元音
+  let i = 0;
+  const id = setInterval(() => {
+    const w = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 };
+    if (i < 10) w[VISEMES[Math.floor(i / 2)]] = i % 2 ? 0.2 : 0.9;
+    onMessage({ type: 'lipsync', weights: w });
+    if (++i > 10) clearInterval(id);
+  }, 180);
+};
 
-        ws.onerror = (err) => {
-            console.error('WebSocket error', err);
-            document.getElementById('info').textContent = '❌ WebSocket 错误';
-        };
+// ---------- 主循环 ----------
+function tick() {
+  requestAnimationFrame(tick);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  controls.update();
+  if (vrm) {
+    const now = performance.now() / 1000;
+    const mocap = now < mocapUntil;
+    if (!mocap) {
+      if (currentAction) mixer.update(dt);
+      else proceduralIdle(clock.elapsedTime);
+    }
+    lookTarget.position.set(mouse.x * 0.8, 1.3 + mouse.y * 0.4, 2.0);
+    if (!CFG.showUi) lookTarget.position.copy(camera.position);  // OBS 模式：看镜头
+    updateFace(dt);
+    vrm.update(dt);   // 归一化骨骼 → 实际骨骼、弹簧骨骼、视线、表情，都在这里生效
+  }
+  renderer.render(scene, camera);
+}
 
-        ws.onclose = () => {
-            console.log('WebSocket closed');
-            document.getElementById('info').textContent = '🔁 断开，尝试重连...';
-            setTimeout(() => location.reload(), 3000);
-        };
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
 
-        function animate() {
-            requestAnimationFrame(animate);
-            if (vrm) {
-                vrm.update(0);
-            }
-            controls.update();
-            renderer.render(scene, camera);
-        }
-        animate();
-
-        window.addEventListener('resize', () => {
-            camera.aspect = window.innerWidth / window.innerHeight;
-            camera.updateProjectionMatrix();
-            renderer.setSize(window.innerWidth, window.innerHeight);
-        });
-    </script>
+(async () => {
+  tick();
+  try {
+    await loadModel();
+    await loadAnimTable();
+    if (animTable[CFG.idle]) await playAnimation(CFG.idle);
+    else console.info('未找到待机动作，使用程序化待机');
+  } catch (e) {
+    console.error(e);
+    setStatus('加载失败：' + e.message);
+    $('panel').classList.remove('hidden');
+  }
+  connectWs();
+})();
+</script>
 </body>
 </html>

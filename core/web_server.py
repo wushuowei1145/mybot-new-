@@ -2,6 +2,7 @@
 import os
 import yaml
 import json
+from urllib.parse import quote
 import zipfile
 import shutil
 import tempfile
@@ -131,11 +132,14 @@ class VMCConnectionManager:
             self.active_connections.remove(websocket)
 
     async def broadcast(self, message: dict):
-        for conn in self.active_connections:
+        dead = []
+        for conn in list(self.active_connections):
             try:
                 await conn.send_json(message)
             except Exception:
-                pass
+                dead.append(conn)
+        for conn in dead:
+            self.disconnect(conn)
 
 vmc_manager = VMCConnectionManager()
 vmc_main_loop = None
@@ -244,7 +248,64 @@ async def set_avatar_control(request: Request):
         avatar_state["scale"] = data["scale"]
     if "animation" in data:
         avatar_state["animation"] = data["animation"]
+    # 推送给浏览器 VRM 页面（旧版只改了内存里的状态，页面从不读取，动作切换无效）
+    if "animation" in data:
+        await vmc_manager.broadcast({"type": "animation", "name": str(data["animation"])})
+    if "expression" in data:
+        try:
+            weight = float(data.get("weight", 1.0))
+        except (TypeError, ValueError):
+            weight = 1.0
+        try:
+            # 走 AgentManager：同时驱动 Warudo（VMC）和网页，名字统一规范化
+            from plugins.agent_plugin import agent
+            agent._apply_expression(str(data["expression"]), weight)
+        except Exception:
+            await vmc_manager.broadcast({"type": "expression", "name": str(data["expression"]), "weight": weight})
+    if "mouth_open" in data:
+        await vmc_manager.broadcast({"type": "lipsync", "weights": {"aa": avatar_state["mouth_open"]}})
     return {"status": "ok"}
+
+
+# 动作 ID → .vrma 文件。可在 agents.yaml 的 vrm.animations 覆盖/追加，例如：
+#   vrm:
+#     animations:
+#       greet: {file: static/vrm/greet.vrma, loop: false}
+DEFAULT_ANIMATIONS = {
+    "idle":   {"file": "static/vrm/idle_loop.vrma", "loop": True},
+    "greet":  {"file": "static/vrm/1.vrma", "loop": False},
+    "dance1": {"file": "static/vrm/わんだふるぷりきゅあ！++FUN☆FUN☆わんだふるDAYS!.vrma", "loop": False},
+    "dance2": {"file": "static/vrm/パイパイ仮面でどうかしらん？.vrma", "loop": False},
+    "kami":   {"file": "static/vrm/VRSuya_Loli_Kami_Requiem.vrma", "loop": False},
+    "doodle": {"file": "static/vrm/VRSuya_Doodle_Dance.vrma", "loop": False},
+}
+
+
+def _animation_table() -> dict:
+    try:
+        cfg = (load_config() or {}).get("vrm", {}) or {}
+    except Exception:
+        cfg = {}
+    table = {k: dict(v) for k, v in DEFAULT_ANIMATIONS.items()}
+    for k, v in (cfg.get("animations") or {}).items():
+        if isinstance(v, str):
+            v = {"file": v}
+        if isinstance(v, dict) and v.get("file"):
+            table[str(k)] = {**table.get(str(k), {}), **v}
+    out = {}
+    for k, v in table.items():
+        f = str(v["file"]).replace("\\", "/").lstrip("/")
+        if not f.startswith("static/") or ".." in f:
+            continue
+        if not Path(f).exists():
+            continue
+        out[k] = {"url": "/" + quote(f), "loop": bool(v.get("loop", k == "idle"))}
+    return out
+
+
+@app.get("/api/avatar/animations")
+async def get_avatar_animations():
+    return _animation_table()
 
 @app.get("/api/avatar/state")
 async def get_avatar_state():
@@ -680,404 +741,55 @@ async def websocket_tts_endpoint(websocket: WebSocket):
 # ============================================================
 # VRM 活皮套
 # ============================================================
+def _render_vrm_viewer(page_cfg: dict) -> HTMLResponse:
+    try:
+        with open("static/vrm_viewer.html", "r", encoding="utf-8") as f:
+            html = f.read()
+    except FileNotFoundError:
+        return HTMLResponse("<h1>缺少 static/vrm_viewer.html</h1>", status_code=500)
+    # 注入页面配置（</ 转义防止提前闭合 script）
+    payload = json.dumps(page_cfg, ensure_ascii=False).replace("</", "<\\/")
+    return HTMLResponse(html.replace("/*__MYBOT_VRM_CONFIG__*/null", payload))
+
+
+def _vrm_page_config(for_obs: bool) -> dict:
+    try:
+        vrm_config = (load_config() or {}).get("vrm", {}) or {}
+    except Exception:
+        vrm_config = {}
+    model_path = str(vrm_config.get("model_path") or "static/vrm/Chocolat.vrm").replace("\\", "/").lstrip("/")
+
+    def num(key, default):
+        try:
+            return float(vrm_config.get(key, default))
+        except (TypeError, ValueError):
+            return default
+    return {
+        "modelUrl": "/" + quote(model_path),
+        "scale": num("scale", 1.0),
+        "xOffset": num("x_offset", 0.0),
+        "yOffset": num("y_offset", 0.0),
+        "transparent": bool(vrm_config.get("background_transparent", True)) if for_obs else False,
+        "showUi": not for_obs,
+        "crossfade": num("crossfade", 0.4),
+        "idle": str(vrm_config.get("idle_animation", "idle")),
+        # 逻辑表情名 → 模型中的表情名，例如 {surprised: "Surprised"}
+        "expressionNames": {str(k): str(v) for k, v in (vrm_config.get("expression_names") or {}).items()},
+        "talkingExpressionScale": num("talking_expression_scale", 0.7),
+        "relaxOverrides": bool(vrm_config.get("relax_expression_overrides", True)),
+    }
+
+
 @app.get("/vrm", response_class=HTMLResponse)
 def vrm_display():
-    config = load_config()
-    vrm_config = config.get("vrm", {})
-    if not vrm_config.get("enabled"):
+    """OBS 浏览器源使用的透明背景 VRM 页面"""
+    try:
+        enabled = ((load_config() or {}).get("vrm", {}) or {}).get("enabled")
+    except Exception:
+        enabled = False
+    if not enabled:
         return HTMLResponse("<h1>VRM 未启用，请在配置文件或仪表盘中开启</h1>")
-    model_path = vrm_config.get("model_path", "static/vrm/Chocolat.vrm")
-    scale = vrm_config.get("scale", 1.0)
-    x_offset = vrm_config.get("x_offset", 0)
-    y_offset = vrm_config.get("y_offset", 0)
-    transparent = vrm_config.get("background_transparent", True)
-
-    bg_color = "transparent" if transparent else "#000"
-
-    html = '''<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8">
-    <title>VRM 活皮套 · VMC 实时驱动</title>
-
-<style>
-:root {
-    --bg: #0d0d12; --bg-sidebar: #12121a; --bg-card: #1a1a24;
-    --text: #ffffff; --text-dim: #a1a1aa; --text-muted: #71717a;
-    --primary: #8b5cf6; --primary-hover: #7c3aed;
-    --success: #10b981; --danger: #ef4444;
-    --border: #27273a; --ring: rgba(139,92,246,0.3);
-    --radius: 12px; --shadow: 0 4px 24px rgba(0,0,0,0.3);
-}
-* { margin:0; padding:0; box-sizing:border-box; }
-body {
-    background: var(--bg);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
-    color: var(--text);
-    display:flex;
-    min-height:100vh;
-}
-.sidebar {
-    width: 240px;
-    background: var(--bg-sidebar);
-    border-right: 1px solid var(--border);
-    padding: 20px 12px;
-    display:flex;
-    flex-direction:column;
-    gap: 4px;
-}
-.sidebar .logo {
-    font-size: 1.1rem;
-    font-weight: 600;
-    color: var(--text);
-    margin-bottom: 24px;
-    padding: 0 12px;
-    display:flex;
-    align-items:center;
-    gap: 10px;
-}
-.sidebar .logo span { font-size: 1.4rem; }
-.nav-btn {
-    width: 100%;
-    text-align: left;
-    padding: 10px 12px;
-    border-radius: 8px;
-    background: transparent;
-    border: none;
-    color: var(--text-dim);
-    cursor: pointer;
-    font-size: 0.9rem;
-    transition: all 0.2s;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-}
-.nav-btn:hover { background: rgba(255,255,255,0.05); color: var(--text); }
-.nav-btn.active { background: var(--primary); color: #fff; }
-.nav-btn .icon { font-size: 1rem; width: 20px; text-align: center; }
-.theme-toggle {
-    margin-top: auto;
-    padding: 10px;
-    text-align: center;
-    cursor: pointer;
-    border-radius: 8px;
-    background: rgba(255,255,255,0.03);
-    color: var(--text-dim);
-    font-size: 0.85rem;
-    border: 1px solid var(--border);
-}
-.main { flex: 1; padding: 32px 40px; overflow-y: auto; background: var(--bg); }
-.tab-content { display: none; }
-.tab-content.active { display: block; }
-h1 { font-size: 1.5rem; font-weight: 600; margin-bottom: 24px; color: var(--text); }
-.card {
-    background: var(--bg-card);
-    border-radius: var(--radius);
-    padding: 24px;
-    margin-bottom: 20px;
-    border: 1px solid var(--border);
-}
-.card h2 { font-size: 1rem; font-weight: 600; margin-bottom: 16px; color: var(--text); display: flex; align-items: center; gap: 8px; }
-label { display: block; margin-bottom: 6px; color: var(--text-dim); font-size: 0.85rem; }
-input, textarea, select {
-    width: 100%;
-    padding: 10px 12px;
-    background: rgba(0,0,0,0.2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    color: var(--text);
-    margin-bottom: 12px;
-    outline: none;
-    font-size: 0.9rem;
-}
-input:focus, textarea:focus, select:focus { border-color: var(--primary); box-shadow: 0 0 0 3px var(--ring); }
-.btn {
-    padding: 10px 20px;
-    background: var(--primary);
-    border: none;
-    border-radius: 8px;
-    color: #fff;
-    font-size: 0.9rem;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all 0.2s;
-}
-.btn:hover { background: var(--primary-hover); }
-.btn.ghost { background: transparent; border: 1px solid var(--border); color: var(--text-dim); }
-.btn.ghost:hover { border-color: var(--text-dim); color: var(--text); }
-.btn.sm { padding: 6px 12px; font-size: 0.8rem; }
-.status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
-.status-item {
-    background: rgba(255,255,255,0.02);
-    border-radius: 10px;
-    padding: 16px;
-    text-align: center;
-    border: 1px solid var(--border);
-}
-.status-item .value { font-size: 1.5rem; font-weight: 700; color: var(--primary); }
-.status-item .label { font-size: 0.75rem; color: var(--text-muted); margin-top: 6px; }
-.badge {
-    display: inline-block;
-    padding: 4px 10px;
-    border-radius: 12px;
-    font-size: 0.75rem;
-    font-weight: 500;
-    margin: 3px 5px;
-    background: rgba(139,92,246,0.15);
-    color: var(--primary);
-}
-.badge.on { background: rgba(16,185,129,0.15); color: var(--success); }
-#log {
-    background: rgba(0,0,0,0.3);
-    border-radius: 10px;
-    padding: 12px;
-    height: 280px;
-    overflow-y: auto;
-    font-family: "Consolas", monospace;
-    font-size: 0.8rem;
-}
-.log-line { padding: 4px 8px; border-radius: 6px; margin-bottom: 2px; }
-.log-line.user { background: rgba(139,92,246,0.1); }
-.log-line.bot { background: rgba(16,185,129,0.1); }
-.plugin-card { background: rgba(255,255,255,0.02); border-radius: 10px; padding: 16px; margin-bottom: 10px; border: 1px solid var(--border); }
-.plugin-card summary { cursor: pointer; font-weight: 600; font-size: 0.95rem; }
-#chatBox { display: flex; flex-direction: column; gap: 8px; }
-.chat-msg { max-width: 75%; padding: 10px 14px; border-radius: 14px; font-size: 0.9rem; }
-.chat-msg.user { align-self: flex-end; background: var(--primary); color: #fff; }
-.chat-msg.bot { align-self: flex-start; background: rgba(255,255,255,0.05); color: var(--text); }
-@media (max-width: 768px) {
-    body { flex-direction: column; }
-    .sidebar { width: 100%; flex-direction: row; flex-wrap: wrap; padding: 10px; gap: 6px; }
-    .sidebar .logo { margin-bottom: 0; margin-right: 12px; font-size: 1rem; }
-    .nav-btn { padding: 8px 10px; font-size: 0.8rem; width: auto; }
-    .main { padding: 16px; }
-    .status-grid { grid-template-columns: repeat(2, 1fr); }
-}
-</style>
-
-</head>
-<body>
-    <div id="status-tip">💤 待机中...</div>
-    <div id="ws-status">│ 连接中...</div>
-    <div id="debug">│ 初始化...</div>
-    <script type="importmap">
-    {
-        "imports": {
-            "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
-            "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
-            "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@2.1.2/lib/three-vrm.module.js"
-        }
-    }
-    </script>
-    <script type="module">
-    import * as THREE from 'three';
-    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-    import { VRMLoaderPlugin } from '@pixiv/three-vrm';
-
-    // ---- 场景 ----
-    const scene = new THREE.Scene();
-    scene.background = null;
-    const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
-    camera.position.set(0, 1.2, 2.5);
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    renderer.setClearColor(0x000000, 0);
-    document.body.appendChild(renderer.domElement);
-
-    const light = new THREE.DirectionalLight(0xffffff, 1.5);
-    light.position.set(1, 1, 1).normalize();
-    scene.add(light);
-    scene.add(new THREE.AmbientLight(0x555555));
-
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.target.set(0, 1, 0);
-    controls.update();
-    controls.enableDamping = true;
-
-    const mouse = new THREE.Vector2(0, 0);
-    document.addEventListener('mousemove', (e) => {
-        mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
-        mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
-    });
-
-    // ---- 加载 VRM ----
-    const loader = new GLTFLoader();
-    loader.register((parser) => new VRMLoaderPlugin(parser));
-    const modelPath = '/''' + model_path + '''';
-    let vrm = null;
-    let clock = new THREE.Clock();
-    const baseY = ''' + str(y_offset) + ''';
-    const debugEl = document.getElementById('debug');
-    const wsStatusEl = document.getElementById('ws-status');
-
-    // ---- VMC 骨骼名称映射 ----
-    const boneMap = {
-        'Head': 'head',
-        'Neck': 'neck',
-        'UpperChest': 'upperChest',
-        'Chest': 'chest',
-        'Spine': 'spine',
-        'Hips': 'hips',
-        'LeftUpperArm': 'leftUpperArm',
-        'LeftLowerArm': 'leftLowerArm',
-        'LeftHand': 'leftHand',
-        'RightUpperArm': 'rightUpperArm',
-        'RightLowerArm': 'rightLowerArm',
-        'RightHand': 'rightHand',
-        'LeftUpperLeg': 'leftUpperLeg',
-        'LeftLowerLeg': 'leftLowerLeg',
-        'LeftFoot': 'leftFoot',
-        'RightUpperLeg': 'rightUpperLeg',
-        'RightLowerLeg': 'rightLowerLeg',
-        'RightFoot': 'rightFoot',
-        'LeftShoulder': 'leftShoulder',
-        'RightShoulder': 'rightShoulder',
-    };
-
-    // ---- BlendShape 名称映射 ----
-    const blendshapeMap = {
-        'Blink': 'blink',
-        'EyeOpen_L': 'eyeLid',
-        'EyeOpen_R': 'eyeLid',
-        'MouthOpen': 'aa',
-        'MouthSmile': 'happy',
-        'MouthFrown': 'sad',
-        'Angry': 'angry',
-        'Surprised': 'surprised',
-    };
-
-    // ---- 加载模型 ----
-    loader.load(
-        modelPath,
-        (gltf) => {
-            vrm = gltf.userData.vrm;
-            vrm.scene.scale.set(''' + str(scale) + ''', ''' + str(scale) + ''', ''' + str(scale) + ''');
-            vrm.scene.position.set(''' + str(x_offset) + ''', baseY, 0);
-            vrm.scene.rotation.y = Math.PI;
-            scene.add(vrm.scene);
-
-            if (vrm.lookAt) vrm.lookAt.target = new THREE.Vector3(0, 0, 0);
-
-            let presets = [], mapKeys = [];
-            if (vrm.blendShapeProxy) {
-                try { presets = vrm.blendShapeProxy.getPresetNames() || []; } catch(e) {}
-                try { mapKeys = Object.keys(vrm.blendShapeProxy._blendShapeMap || {}); } catch(e) {}
-            }
-            debugEl.innerHTML = `▤ 预设: ${presets.join(', ') || '无'}\n▤ 映射: ${mapKeys.join(', ') || '无'}`;
-            console.log('预设:', presets);
-            console.log('映射:', mapKeys);
-
-            // ---- 连接 WebSocket VMC 中继 ----
-            const ws = new WebSocket('ws://' + window.location.host + '/ws/vmc');
-            ws.onopen = () => {
-                wsStatusEl.textContent = '● VMC 已连接';
-                wsStatusEl.style.color = '#0f0';
-            };
-            ws.onclose = () => {
-                wsStatusEl.textContent = '○ VMC 断开';
-                wsStatusEl.style.color = '#f00';
-            };
-            ws.onerror = (e) => {
-                wsStatusEl.textContent = '! WebSocket 错误';
-                wsStatusEl.style.color = '#ff0';
-            };
-            ws.onmessage = (ev) => {
-                try {
-                    const data = JSON.parse(ev.data);
-                    if (!vrm) return;
-                    if (data.type === 'bone') {
-                        const vrmName = boneMap[data.name];
-                        if (vrmName && vrm.humanoid) {
-                            const boneNode = vrm.humanoid.getBoneNode(vrmName);
-                            if (boneNode) {
-                                const pos = data.position;
-                                boneNode.position.set(pos[0], pos[1], pos[2]);
-                                const rot = data.rotation;
-                                boneNode.quaternion.set(rot[0], rot[1], rot[2], rot[3]);
-                            }
-                        }
-                    } else if (data.type === 'blendshape') {
-                        if (vrm.blendShapeProxy) {
-                            const vrmName = blendshapeMap[data.name] || data.name;
-                            try {
-                                vrm.blendShapeProxy.setValue(vrmName, data.weight);
-                            } catch(e) {
-                                console.warn('BlendShape 设置失败:', vrmName, e);
-                            }
-                        }
-                    }
-                } catch(e) {
-                    console.warn('WebSocket 消息解析失败:', e);
-                }
-            };
-
-            // ---- 动画循环（呼吸、眨眼、眼球追踪） ----
-            let blinkTimer = 0;
-            let breathPhase = 0;
-
-            function animate() {
-                requestAnimationFrame(animate);
-                const delta = clock.getDelta();
-                controls.update();
-
-                if (!vrm) {
-                    renderer.render(scene, camera);
-                    return;
-                }
-
-                try {
-                    // 呼吸
-                    breathPhase += delta * 0.8;
-                    vrm.scene.position.y = baseY + Math.sin(breathPhase) * 0.002;
-                    vrm.scene.rotation.z = Math.sin(breathPhase * 0.7) * 0.002;
-
-                    // 眨眼（备用）
-                    blinkTimer += delta;
-                    if (blinkTimer > 2.5 + Math.random() * 3) {
-                        blinkTimer = 0;
-                        if (vrm.blendShapeProxy) {
-                            try {
-                                vrm.blendShapeProxy.setValue('blink', 1.0);
-                                setTimeout(() => {
-                                    if (vrm && vrm.blendShapeProxy) vrm.blendShapeProxy.setValue('blink', 0);
-                                }, 120);
-                            } catch(e) {}
-                        }
-                    }
-
-                    // 眼球追踪
-                    if (vrm.lookAt) {
-                        const lookTarget = new THREE.Vector3(mouse.x * 0.6, mouse.y * 0.3 + 0.2, 1.8);
-                        vrm.lookAt.target.copy(lookTarget);
-                    }
-                } catch(e) {
-                    console.error('动画循环出错:', e);
-                }
-
-                renderer.render(scene, camera);
-            }
-            animate();
-        },
-        undefined,
-        (error) => {
-            console.error('× VRM 加载失败:', error);
-            document.getElementById('status-tip').textContent = '× 模型加载失败';
-            document.getElementById('status-tip').style.opacity = '1';
-            debugEl.innerHTML = `× 加载失败: ${error.message}`;
-        }
-    );
-
-    window.addEventListener('resize', () => {
-        camera.aspect = window.innerWidth / window.innerHeight;
-        camera.updateProjectionMatrix();
-        renderer.setSize(window.innerWidth, window.innerHeight);
-    });
-    </script>
-</body>
-</html>'''
-    return HTMLResponse(html)
+    return _render_vrm_viewer(_vrm_page_config(for_obs=True))
 
 # ============================================================
 # TTS 测试页面
@@ -1289,7 +1001,12 @@ async def test_vmc_connection(request: Request):
     try:
         # VMC 数据必须持续发送才能让 Warudo 保持住表情，这里持续 3 秒。
         from core.vmc_client import VMCClient
-        client = VMCClient(ip=ip, port=port)
+        try:
+            vmc_cfg = dict((load_config() or {}).get("vmc", {}) or {})
+        except Exception:
+            vmc_cfg = {}
+        vmc_cfg.update({"ip": ip, "port": port})
+        client = VMCClient.from_config(vmc_cfg)
         client.set_expression("happy", 1.0)
         await asyncio.sleep(3)
         client.reset_all()
@@ -1300,11 +1017,8 @@ async def test_vmc_connection(request: Request):
 
 @app.get("/vrm-viewer", response_class=HTMLResponse)
 def vrm_viewer_page():
-    try:
-        with open("static/vrm_viewer.html", "r", encoding="utf-8") as f:
-            return HTMLResponse(content=f.read())
-    except FileNotFoundError:
-        return HTMLResponse("<h1>请创建 static/vrm_viewer.html</h1>")
+    """调试用预览页（带状态面板和动作按钮）"""
+    return _render_vrm_viewer(_vrm_page_config(for_obs=False))
 
 # ============================================================
 # 主仪表盘 HTML（专业版）
@@ -1927,7 +1641,7 @@ async function saveAgentConfig(){
                        ai_provider:document.getElementById('cf_ai_base').value,ai_api_key:document.getElementById('cf_ai_key').value,ai_model:document.getElementById('cf_ai_model').value},
         stt:{enabled:document.getElementById('stt_enabled').checked,api_base:document.getElementById('stt_api_base').value,api_key:document.getElementById('stt_api_key').value,model:document.getElementById('stt_model').value},
         live2d:{enabled:document.getElementById('live2d_enabled').checked,model_name:document.getElementById('live2d_model_name').value,model_path:document.getElementById('live2d_model_path').value,scale:parseFloat(document.getElementById('live2d_scale').value)||1.0,x_offset:parseInt(document.getElementById('live2d_x_offset').value)||0,y_offset:parseInt(document.getElementById('live2d_y_offset').value)||0},
-        vrm:{enabled:document.getElementById('vrm_enabled').checked,model_path:document.getElementById('vrm_model_path').value,scale:parseFloat(document.getElementById('vrm_scale').value)||1.0,x_offset:parseInt(document.getElementById('vrm_x_offset').value)||0,y_offset:parseInt(document.getElementById('vrm_y_offset').value)||0},
+        vrm:{enabled:document.getElementById('vrm_enabled').checked,model_path:document.getElementById('vrm_model_path').value,scale:parseFloat(document.getElementById('vrm_scale').value)||1.0,x_offset:parseFloat(document.getElementById('vrm_x_offset').value)||0,y_offset:parseFloat(document.getElementById('vrm_y_offset').value)||0},
         permissions:{admin_users:document.getElementById('admin_users').value.split(',').map(function(s){return s.trim()}).filter(Boolean),
                      blacklist_users:document.getElementById('blacklist_users').value.split(',').map(function(s){return s.trim()}).filter(Boolean)},
         plugin_market:{enabled:document.getElementById('plugin_market_enabled').checked,repo_url:document.getElementById('plugin_market_url').value},
