@@ -279,15 +279,61 @@ class PluginManager:
         """获取所有插件实例"""
         return self.plugins
 
+    async def _dispatch_command(self, event: BaseEvent) -> bool:
+        """
+        先在所有插件的 __commands__ 里找命令（例如 /ban）。
+        命中后执行命令并取消事件，后面的插件（包括 AI 对话插件）不会再处理这条消息。
+        返回是否命中。
+        """
+        text = (getattr(event, "message", "") or "").strip()
+        if not text:
+            return False
+        # 前缀越长越优先，避免 /ban 抢先匹配 /banlist 之类的命令
+        candidates = []
+        for plugin in self.plugins.values():
+            for prefix, handler in (plugin.commands or {}).items():
+                candidates.append((prefix, plugin, handler))
+        candidates.sort(key=lambda c: len(c[0]), reverse=True)
+        for prefix, plugin, handler in candidates:
+            if not prefix or not text.startswith(prefix):
+                continue
+            rest = text[len(prefix):]
+            if rest and rest[0].isascii() and rest[0].isalpha():
+                continue   # “/bananas” 不应当被当成 “/ban”；“/ban123” 仍然有效
+            args = rest.strip()
+            try:
+                params = list(inspect.signature(handler).parameters.keys())
+                if len(params) >= 3:
+                    await handler(event, args, plugin)
+                else:
+                    await handler(event, args)
+            except Exception as e:
+                print(f"[插件 {plugin.name}] 命令 {prefix} 执行出错: {e}")
+            event.cancel()
+            return True
+        return False
+
     async def process_event(self, event: BaseEvent):
         """
-        将事件分发给所有插件处理
-        如果事件被取消（cancelled），停止分发
+        将事件分发给所有插件处理。
+        - 消息事件先匹配命令，命中就只执行命令，不再交给 AI 回复；
+        - 每个插件单独捕获异常：一个插件出错只记日志，不影响其他插件，也不会让适配器断线；
+        - 事件被取消（cancelled）后停止分发。
         """
-        for plugin in self.plugins.values():
+        if event.type.value.startswith("message"):
+            if await self._dispatch_command(event):
+                return
+        for plugin in list(self.plugins.values()):
             if event.is_cancelled():
                 break
-            await plugin.handle_event(event)
+            try:
+                await plugin.handle_event(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                import traceback
+                print(f"[插件 {plugin.name}] 处理事件出错，已跳过: {e}")
+                traceback.print_exc()
 
     def get_plugin_info(self, name: str) -> Optional[dict]:
         """获取插件信息"""

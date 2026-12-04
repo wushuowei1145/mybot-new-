@@ -8,6 +8,9 @@ async def handle_event(event: BaseEvent, plugin=None):
         return
 
     user_msg = event.message if hasattr(event, "message") else ""
+    # 以 / 开头的是命令（包括没有插件认领的、打错的命令），不交给 AI 回复
+    if (user_msg or "").lstrip().startswith("/"):
+        return
     is_group = isinstance(event, GroupMessageEvent)
     at_bot = event.at_bot if hasattr(event, "at_bot") else False
 
