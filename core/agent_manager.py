@@ -1,4 +1,5 @@
 import yaml
+import inspect
 import json
 import re
 import asyncio
@@ -428,6 +429,9 @@ class AgentManager:
             if func:
                 try:
                     res = func(**args)
+                    # 支持异步工具（Minecraft 工具会等待桥接器回报真实结果）
+                    if inspect.isawaitable(res):
+                        res = await res
                 except Exception as e:
                     res = f"工具执行出错: {e}"
                 outputs.append(f"{func_name}结果：{res}")
@@ -896,7 +900,8 @@ class AgentManager:
         """主动行为循环"""
         while True:
             await asyncio.sleep(self.mc_proactive_interval)
-            if not self.mc_adapter or not self.mc_adapter.websocket:
+            # 机器人真的在服务器里才行动，否则只会白白消耗 token
+            if not self.mc_adapter or not self.mc_adapter.bridge.get("bot_online"):
                 continue
             if not self.behavior_config.get('proactive', False):
                 continue

@@ -191,8 +191,11 @@ async def load_adapters(bot: Bot):
             web_host, web_port = _get_web_bind()
             if web_host in ("0.0.0.0", "::", ""):
                 web_host = "127.0.0.1"
+            # 中转地址可用 minecraft.relay_url 指定；默认连本机 Web 服务
+            relay = mc_cfg.get("relay_url") or f"ws://{web_host}:{web_port}/ws/minecraft"
+            sep = "&" if "?" in relay else "?"
             adapter = MinecraftPlayerAdapter(
-                ws_url=f"ws://{web_host}:{web_port}/ws/minecraft?token={quote(get_admin_token())}")
+                ws_url=f"{relay}{sep}role=adapter&token={quote(get_admin_token())}")
             bot.add_adapter(adapter)
             if agent_manager:
                 agent_manager.set_mc_adapter(adapter)

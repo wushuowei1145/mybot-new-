@@ -200,18 +200,24 @@ async def websocket_vmc_relay(websocket: WebSocket):
 # ============================================================
 # Minecraft 桥接 WebSocket 和连接管理
 # ============================================================
-minecraft_connections = []
+from core.minecraft_hub import MinecraftHub
+
+
+def _minecraft_config() -> dict:
+    try:
+        return (load_config() or {}).get("minecraft", {}) or {}
+    except Exception:
+        return {}
+
+
+# 中转：Node 桥接器用 ?role=bridge 连接，Python 适配器用 ?role=adapter 连接，消息双向转发
+mc_hub = MinecraftHub(config_provider=_minecraft_config)
+
 
 @app.websocket("/ws/minecraft")
 async def websocket_minecraft(websocket: WebSocket):
     await websocket.accept()
-    minecraft_connections.append(websocket)
-    try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        if websocket in minecraft_connections:
-            minecraft_connections.remove(websocket)
+    await mc_hub.handle(websocket, websocket.query_params.get("role", "bridge"))
 
 # ============================================================
 # 虚拟形象控制 API
@@ -280,7 +286,9 @@ async def update_minecraft_config(request: Request):
     })
     config["minecraft"] = mc
     save_config(config)
-    return {"status": "ok"}
+    # 推给已连接的桥接器：它会断开当前机器人并用新地址重新进服
+    await mc_hub.push_config()
+    return {"status": "ok", "bridge_connected": mc_hub.status()["bridge_connected"]}
 
 PACK_DIR = Path("static/minecraft/packs")
 PACK_DIR.mkdir(parents=True, exist_ok=True)
@@ -323,21 +331,32 @@ async def delete_pack(filename: str):
 
 @app.post("/api/minecraft/command")
 async def send_minecraft_command(request: Request):
-    data = await request.json()
-    command = data.get("command", "")
+    """
+    让机器人在服务器里执行一条指令，并返回真实结果：
+    - 桥接器没连上 / 机器人不在服务器 / 超时 → success=false 和原因（HTTP 503/504）；
+    - 成功 → success=true，output 是执行后 1~2 秒内服务器回给机器人的消息（例如“权限不足”“已传送”）。
+    旧版用了 Starlette 不存在的 conn.send(str)，异常被吞掉后照样返回 ok。
+    """
+    try:
+        data = await request.json()
+    except Exception:
+        data = {}
+    command = str((data or {}).get("command", "")).strip().lstrip("/")
     if not command:
-        return {"error": "缺少 command 参数"}
-    if not minecraft_connections:
-        return {"error": "没有 Minecraft 桥接器连接"}
-    for conn in minecraft_connections:
-        try:
-            await conn.send(json.dumps({
-                "type": "send_command",
-                "command": command
-            }))
-        except:
-            pass
-    return {"status": "ok"}
+        return JSONResponse(status_code=400, content={"success": False, "error": "缺少 command 参数"})
+    res = await mc_hub.request({"type": "send_command", "command": command}, timeout=10)
+    output = (res.get("data") or {}).get("output", []) if isinstance(res.get("data"), dict) else []
+    body = {"success": res["success"], "command": "/" + command, "output": output, "error": res.get("error", "")}
+    if res["success"]:
+        return body
+    code = 504 if "没有回应" in body["error"] else 503
+    return JSONResponse(status_code=code, content=body)
+
+
+@app.get("/api/minecraft/bridge")
+async def get_minecraft_bridge_status():
+    """中转与桥接器状态：桥接器是否连接、机器人是否在服务器、最近错误"""
+    return {**mc_hub.status(), "config": mc_hub.bridge_config()}
 
 # ===== 新增：Minecraft 状态查询 =====
 @app.get("/api/minecraft/status")
@@ -352,11 +371,13 @@ async def get_minecraft_status():
             mc_adapter = adapter
             break
     if not mc_adapter:
-        return {"error": "Minecraft 适配器未加载"}
-    # 组装状态
+        return {"error": "Minecraft 适配器未加载", "bridge": mc_hub.status()}
+    # 组装状态：connected 表示“机器人真的在服务器里”，而不只是适配器连上了中转
     state = mc_adapter.ai_state.copy()
     state["nearby_players"] = mc_adapter.nearby_players
-    state["connected"] = mc_adapter.websocket is not None
+    hub = mc_hub.status()
+    state["connected"] = hub["bot_online"]
+    state["bridge"] = hub
     return state
 
 # ============================================================
@@ -1673,8 +1694,14 @@ textarea { resize:vertical; min-height:80px; font-family:inherit; }
         </div>
         <div class="card">
             <h2>⊗ 桥接状态</h2>
-            <p>WebSocket 连接数：<span id="mcBridgeCount">0</span></p>
+            <p>桥接器：<span id="mcBridgeCount">-</span></p>
+            <p>机器人：<span id="mcBotState">-</span></p>
             <button class="btn sm ghost" onclick="refreshMcBridgeStatus()">🔄 刷新</button>
+            <div style="margin-top:12px;display:flex;gap:8px;">
+                <input id="mcCommand" type="text" placeholder="服务器指令，例如 time set day（不用加 /）" style="flex:1">
+                <button class="btn sm" onclick="sendMcCommand()">执行</button>
+            </div>
+            <pre id="mcCommandResult" style="white-space:pre-wrap;margin-top:8px;"></pre>
         </div>
     </div>
 
@@ -2121,8 +2148,25 @@ async function deletePack(name){
     if(r.ok){ loadPackList(); } else { alert('删除失败'); }
 }
 async function updateMcBridgeStatus(){
-    var r=await fetch('/api/minecraft/config'); // 仅为示例
-    document.getElementById('mcBridgeCount').textContent='（待实现）';
+    try{
+        var r=await fetch('/api/minecraft/bridge'); var d=await r.json();
+        var names={spawn:'在服务器中',login:'登录中',offline:'离线',end:'已断开',kicked:'被踢出',error:'出错',connecting:'连接中'};
+        document.getElementById('mcBridgeCount').textContent=d.bridge_connected?('● 已连接（'+d.bridges+'）'):'× 未连接（请运行 mc启动.bat）';
+        var b=d.bot||{};
+        document.getElementById('mcBotState').textContent=(names[b.state]||b.state||'-')+(b.detail?('：'+b.detail):'')+(b.server?(' @ '+b.server):'');
+    }catch(e){ document.getElementById('mcBridgeCount').textContent='读取失败'; }
+}
+async function sendMcCommand(){
+    var cmd=document.getElementById('mcCommand').value.trim(); var out=document.getElementById('mcCommandResult');
+    if(!cmd){ out.textContent='请输入指令'; return; }
+    out.textContent='执行中...';
+    try{
+        var r=await fetch('/api/minecraft/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command:cmd})});
+        var d=await r.json();
+        if(d.success){ out.textContent='● 已执行 '+d.command+((d.output&&d.output.length)?('\n服务器回应：\n'+d.output.join('\n')):'\n（服务器没有回应消息）'); }
+        else{ out.textContent='× 失败：'+(d.error||('HTTP '+r.status)); }
+    }catch(e){ out.textContent='× 请求失败：'+e; }
+    updateMcBridgeStatus();
 }
 function refreshMcBridgeStatus(){ updateMcBridgeStatus(); }
 

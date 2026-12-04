@@ -36,6 +36,16 @@ if not exist "node_modules" (
     echo [提示] 依赖安装完成！
 )
 
+:: ===== 连接地址（按需取消注释修改）=====
+:: MyBot 中转地址：桥接器和 MyBot 不在同一台电脑时改成 MyBot 电脑的 IP，并填写令牌
+:: set MYBOT_WS_URL=ws://127.0.0.1:8000/ws/minecraft
+:: set MYBOT_TOKEN=这里填 config/.env 里的 MYBOT_ADMIN_TOKEN
+:: Minecraft 服务器地址默认用控制台「Minecraft」页的配置；要强制覆盖时再设置：
+:: set MC_HOST=127.0.0.1
+:: set MC_PORT=25565
+:: set MC_USER=MyBot_AI
+:: set MC_AUTH=offline
+
 :: 启动桥接器
 echo.
 echo [信息] 正在启动 Minecraft 桥接器...

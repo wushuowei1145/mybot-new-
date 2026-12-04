@@ -350,29 +350,31 @@ def play_animation(animation_id: str) -> str:
         asyncio.run(_send())
         return f"已切换到动画: {animation_id}"
 
-def minecraft_command(command: str) -> str:
+async def _mc_request(payload: dict, ok_text, timeout: float = 10.0) -> str:
     """
-    在 Minecraft 联机服务器中执行一条指令（不需要加斜杠）。
-    该函数会通过 HTTP 请求将指令发送给桥接服务（Node.js）执行。
+    通过进程内的 Minecraft 中转把请求发给桥接器，等待并返回真实结果。
+    旧版这些工具都是 create_task 发出去就返回“已执行”，失败了 AI 也不知道。
     """
-    async def _send():
-        try:
-            async with aiohttp.ClientSession() as session:
-                await session.post(
-                    "http://127.0.0.1:8000/api/minecraft/command",
-                    headers=_internal_auth_headers(),
-                    json={"command": command},
-                    timeout=aiohttp.ClientTimeout(total=2)
-                )
-        except Exception as e:
-            print(f"[Minecraft指令] 发送失败: {e}")
-
     try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(_send())
-    except RuntimeError:
-        asyncio.run(_send())
-    return f"已在服务器执行指令：/{command}"
+        from core.web_server import mc_hub
+    except Exception as e:
+        return f"失败：Minecraft 中转不可用（{e}）"
+    res = await mc_hub.request(payload, timeout=timeout)
+    if not res["success"]:
+        return f"失败：{res.get('error') or '未知错误'}"
+    return ok_text(res.get("data") or {}) if callable(ok_text) else ok_text
+
+
+async def minecraft_command(command: str) -> str:
+    """在 Minecraft 服务器执行一条指令（不需要加斜杠），返回服务器的真实回应"""
+    cmd = str(command or "").strip().lstrip("/")
+    if not cmd:
+        return "失败：指令为空"
+
+    def ok(d):
+        out = d.get("output") or []
+        return f"已执行 /{cmd}" + (f"，服务器回应：{' | '.join(out)}" if out else "（服务器无回应消息）")
+    return await _mc_request({"type": "send_command", "command": cmd}, ok)
 
 # ==================== 新增 Minecraft 高阶工具实现 ====================
 _agent_instance = None
@@ -384,78 +386,43 @@ def set_agent(agent):
 def get_agent():
     return _agent_instance
 
-def mc_move_to(x: float, y: float, z: float) -> str:
-    """移动到指定坐标"""
-    async def _send():
-        agent = get_agent()
-        if agent and agent.mc_adapter:
-            await agent.mc_adapter.send_action("move_to", x=x, y=y, z=z)
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(_send())
-    except RuntimeError:
-        asyncio.run(_send())
-    return f"正在移动至 ({x}, {y}, {z})"
+async def mc_move_to(x: float, y: float, z: float) -> str:
+    """移动到指定坐标（返回“已出发”，到达与否由桥接器另行汇报）"""
+    return await _mc_request({"type": "move_to", "x": x, "y": y, "z": z},
+                             lambda d: f"已出发前往 ({x}, {y}, {z})，距离约 {d.get('distance', '?')} 格")
 
-def mc_break_block(x: float, y: float, z: float) -> str:
+
+async def mc_break_block(x: float, y: float, z: float) -> str:
     """破坏方块"""
-    async def _send():
-        agent = get_agent()
-        if agent and agent.mc_adapter:
-            await agent.mc_adapter.send_action("break_block", x=x, y=y, z=z)
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(_send())
-    except RuntimeError:
-        asyncio.run(_send())
-    return f"正在破坏方块 ({x}, {y}, {z})"
+    return await _mc_request({"type": "break_block", "x": x, "y": y, "z": z},
+                             lambda d: f"已挖掉 ({x}, {y}, {z}) 的 {d.get('block', '方块')}", timeout=20)
 
-def mc_place_block(x: float, y: float, z: float, block: str) -> str:
+
+async def mc_place_block(x: float, y: float, z: float, block: str) -> str:
     """放置方块"""
-    async def _send():
-        agent = get_agent()
-        if agent and agent.mc_adapter:
-            await agent.mc_adapter.send_action("place_block", x=x, y=y, z=z, block=block)
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(_send())
-    except RuntimeError:
-        asyncio.run(_send())
-    return f"正在放置 {block} 到 ({x}, {y}, {z})"
+    return await _mc_request({"type": "place_block", "x": x, "y": y, "z": z, "block": block},
+                             f"已在 ({x}, {y}, {z}) 放置 {block}", timeout=15)
 
-def mc_equip_item(item: str) -> str:
+
+async def mc_equip_item(item: str) -> str:
     """装备物品"""
-    async def _send():
-        agent = get_agent()
-        if agent and agent.mc_adapter:
-            await agent.mc_adapter.send_action("equip_item", item=item)
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(_send())
-    except RuntimeError:
-        asyncio.run(_send())
-    return f"正在装备 {item}"
+    return await _mc_request({"type": "equip_item", "item": item}, f"已装备 {item}")
 
-def mc_chat_to(player: str, message: str) -> str:
+
+async def mc_chat_to(player: str, message: str) -> str:
     """私聊玩家"""
-    async def _send():
-        agent = get_agent()
-        if agent and agent.mc_adapter:
-            await agent.mc_adapter.send_message(f"player_{player}", message)
-    try:
-        loop = asyncio.get_running_loop()
-        loop.create_task(_send())
-    except RuntimeError:
-        asyncio.run(_send())
-    return f"已私聊 {player}"
+    return await _mc_request({"type": "tell", "player": player, "message": message}, f"已私聊 {player}")
+
 
 def mc_get_position() -> str:
     """获取当前位置"""
     agent = get_agent()
     if agent and agent.mc_adapter:
-        pos = agent.mc_adapter.ai_state.get('position', (0,0,0))
-        return f"当前位置：({pos[0]}, {pos[1]}, {pos[2]})"
-    return "无法获取位置"
+        if not agent.mc_adapter.bridge.get("bot_online"):
+            return "失败：机器人当前不在服务器中，位置未知"
+        pos = agent.mc_adapter.ai_state.get('position', (0, 0, 0))
+        return f"当前位置：({pos[0]:.1f}, {pos[1]:.1f}, {pos[2]:.1f})"
+    return "失败：Minecraft 适配器未启用"
 
 # ==================== 工具映射 ====================
 TOOL_MAP = {
